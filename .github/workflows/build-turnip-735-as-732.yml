@@ -1,0 +1,118 @@
+name: Build Turnip (A735 as A732)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: 'Mesa branch or tag'
+        required: true
+        default: 'main'
+      ndk_version:
+        description: 'Android NDK version'
+        required: true
+        default: 'r27c'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            meson ninja-build pkg-config python3-mako python3-jinja2 \
+            python3-yaml bison flex glslang-tools patchelf zip unzip curl git
+
+      - name: Download Android NDK
+        run: |
+          NDK_VER="${{ github.event.inputs.ndk_version }}"
+          curl -fsSL "https://dl.google.com/android/repository/android-ndk-${NDK_VER}-linux.zip" -o ndk.zip
+          unzip -q ndk.zip -d "$HOME/android-ndk"
+          rm ndk.zip
+          echo "ANDROID_NDK_HOME=$HOME/android-ndk/android-ndk-${NDK_VER}" >> "$GITHUB_ENV"
+
+      - name: Clone Mesa
+        run: |
+          git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
+            https://gitlab.freedesktop.org/mesa/mesa.git mesa
+          cd mesa
+          echo "MESA_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "MESA_VER=$(cat VERSION | tr -d '[:space:]')" >> "$GITHUB_ENV"
+
+      - name: Patch freedreno_devices.py (A735 -> A732/a7xx_gen2)
+        run: |
+          python3 patch_a735_as_a732.py mesa/src/freedreno/common/freedreno_devices.py
+
+      - name: Create Meson cross file
+        run: |
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          cat <<EOF > android-aarch64.txt
+          [binaries]
+          ar = '${TOOLCHAIN}/bin/llvm-ar'
+          c = ['ccache', '${TOOLCHAIN}/bin/aarch64-linux-android30-clang']
+          cpp = ['ccache', '${TOOLCHAIN}/bin/aarch64-linux-android30-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
+          c_ld = 'lld'
+          cpp_ld = 'lld'
+          strip = '${TOOLCHAIN}/bin/llvm-strip'
+          pkg-config = ['env', 'PKG_CONFIG_LIBDIR=.', '/usr/bin/pkg-config']
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          EOF
+          # Remove ccache wrapper if ccache is not installed
+          if ! command -v ccache >/dev/null 2>&1; then
+            sed -i "s/'ccache', //g" android-aarch64.txt
+          fi
+
+      - name: Configure and build Turnip
+        run: |
+          meson setup mesa/build-android mesa \
+            --cross-file "$PWD/android-aarch64.txt" \
+            -Dbuildtype=release \
+            -Dstrip=true \
+            -Dplatforms=android \
+            -Dplatform-sdk-version=34 \
+            -Dandroid-stub=true \
+            -Dandroid-libbacktrace=disabled \
+            -Degl=disabled \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds=kgsl
+          ninja -C mesa/build-android src/freedreno/vulkan/libvulkan_freedreno.so
+
+      - name: Package Adrenotools ZIP
+        run: |
+          mkdir -p pkg
+          cp mesa/build-android/src/freedreno/vulkan/libvulkan_freedreno.so pkg/
+          patchelf --set-soname vulkan.adreno.so pkg/libvulkan_freedreno.so || true
+
+          cat <<EOF > pkg/meta.json
+          {
+            "schemaVersion": 1,
+            "name": "Turnip A735-as-A732 (${MESA_VER})",
+            "description": "Mesa Turnip (${MESA_SHA}) mapping Adreno 735 (0x43030B00) to Adreno 732 / a7xx_gen2 profile",
+            "author": "Custom Cloud Build",
+            "packageVersion": "1",
+            "vendor": "Mesa",
+            "driverVersion": "${MESA_VER}-${MESA_SHA}",
+            "minApi": 30,
+            "libraryName": "libvulkan_freedreno.so"
+          }
+          EOF
+
+          OUT_ZIP="Turnip-A735-as-A732-${MESA_VER}-${MESA_SHA}.zip"
+          (cd pkg && zip -9 "../${OUT_ZIP}" libvulkan_freedreno.so meta.json)
+          echo "OUT_ZIP=${OUT_ZIP}" >> "$GITHUB_ENV"
+
+      - name: Upload Adrenotools package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.OUT_ZIP }}
+          path: ${{ env.OUT_ZIP }}
