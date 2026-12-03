@@ -1,4 +1,4 @@
-name: Build Turnip Performance (A735)
+name: Build Turnip A735 Pure Performance
 
 on:
   workflow_dispatch:
@@ -7,11 +7,6 @@ on:
         description: 'Mesa branch or tag'
         required: true
         default: 'main'
-      spoof_as_732:
-        description: 'Rename FD735 to FD732 in freedreno_devices.py'
-        type: boolean
-        required: false
-        default: false
 
 jobs:
   build:
@@ -35,22 +30,58 @@ jobs:
           git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
-      - name: Apply A735 Performance Tweaks
+      - name: Isolate A735 patches & optimize CPU/KGSL
         run: |
-          if [ -f wn-drivers/patches/apply_perf_variant.py ]; then
-            sed -i 's/1000/250/g' wn-drivers/patches/apply_perf_variant.py || true
-          fi
+          python3 - << 'EOF'
+          import re
 
-          if [ "${{ github.event.inputs.spoof_as_732 }}" = "true" ] && [ -f patch_a735_as_a732.py ]; then
-            python3 patch_a735_as_a732.py wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py
-          fi
+          # 1. Strip patches meant only for other GPUs (A8xx, A7xx gen1/gen2, 64b atomics)
+          #    Keep only Android/Winlator UBWC, IMapper5, and Performance (-p) patches.
+          wn_sh = "wn-drivers/build_wn_turnip.sh"
+          with open(wn_sh, "r", encoding="utf-8") as f:
+              txt = f.read()
 
-      - name: Build Performance (-p) Turnip ZIP
+          clean_extra = (
+              'export EXTRA_SCRIPT="'
+              'patches/fix_gralloc_flushall.py:'
+              'patches/add_aimapper_gralloc.py:'
+              'patches/add_ubwc_swapchain_usage.py"'
+          )
+          txt_new, n = re.subn(r'export EXTRA_SCRIPT="[^"]*"', clean_extra, txt)
+          if n:
+              with open(wn_sh, "w", encoding="utf-8") as f:
+                  f.write(txt_new)
+              print("Isolated EXTRA_SCRIPT to A735-relevant patches only.")
+
+          # 2. Tighten KGSL PWR_MAX re-assertion interval (1000 -> 250 submissions)
+          perf_py = "wn-drivers/patches/apply_perf_variant.py"
+          with open(perf_py, "r", encoding="utf-8") as f:
+              ptxt = f.read()
+          if "1000" in ptxt:
+              with open(perf_py, "w", encoding="utf-8") as f:
+                  f.write(ptxt.replace("1000", "250"))
+              print("Updated KGSL PWR_MAX refresh interval: 1000 -> 250.")
+
+          # 3. Add ARMv8.2-A + dotprod + fp16 tuning in build_turnip.sh cross-file if possible
+          bt_sh = "wn-drivers/build_turnip.sh"
+          with open(bt_sh, "r", encoding="utf-8") as f:
+              btxt = f.read()
+          if "-march=armv8.2-a+dotprod+fp16" not in btxt:
+              btxt = btxt.replace(
+                  "-fno-exceptions",
+                  "-march=armv8.2-a+dotprod+fp16 -fno-exceptions",
+              )
+              with open(bt_sh, "w", encoding="utf-8") as f:
+                  f.write(btxt)
+              print("Added ARMv8.2-A + dotprod + fp16 CPU flags for Snapdragon 8s Gen 3.")
+          EOF
+
+      - name: Build Pure A735 Performance (-p) ZIP
         run: |
           cd wn-drivers
           export MESA_LOCAL_SRC="$PWD/mesa_ref"
           export BUILD_VARIANTS="p"
-          export BUILD_VERSION="A735-perf"
+          export BUILD_VERSION="A735-pure-perf"
           bash build_wn_turnip.sh
 
       - name: Collect built ZIP
@@ -64,8 +95,8 @@ jobs:
             exit 1
           fi
 
-      - name: Upload Adrenotools Performance ZIP
+      - name: Upload Adrenotools A735 Performance ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Turnip-A735-Performance
+          name: Turnip-A735-Pure-Performance
           path: out/*.zip
