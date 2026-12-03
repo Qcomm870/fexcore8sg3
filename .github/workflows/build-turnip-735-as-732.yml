@@ -42,21 +42,16 @@ jobs:
 
       - name: Apply A735 Performance Tweaks
         run: |
-          # 1. Enable ThinLTO in build_turnip.sh for faster ir3 shader compilation & lower CPU overhead
           if [ "${{ github.event.inputs.enable_thin_lto }}" = "true" ]; then
             if ! grep -q "b_lto" wn-drivers/build_turnip.sh; then
               sed -i 's/-Dbuildtype=release/-Dbuildtype=release -Db_lto=true -Db_lto_mode=thin/g' wn-drivers/build_turnip.sh
-              echo "Enabled ThinLTO in build_turnip.sh"
             fi
           fi
 
-          # 2. Tighten KGSL PWR_MAX re-assertion interval (1000 -> 250 submissions) if present
           if [ -f wn-drivers/patches/apply_perf_variant.py ]; then
             sed -i 's/1000/250/g' wn-drivers/patches/apply_perf_variant.py || true
-            echo "Adjusted KGSL PWR_MAX refresh interval in apply_perf_variant.py"
           fi
 
-          # 3. Optional FD735 -> FD732 rename
           if [ "${{ github.event.inputs.spoof_as_732 }}" = "true" ] && [ -f patch_a735_as_a732.py ]; then
             python3 patch_a735_as_a732.py wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py
           fi
@@ -69,22 +64,19 @@ jobs:
           export BUILD_VERSION="A735-perf"
           bash build_wn_turnip.sh
 
-      - name: Create Winlator Env Cheatsheet
+      - name: Collect built ZIP
         run: |
-          cat <<'EOF' > A735_Winlator_Env.txt
-          # Рекомендуемые переменные окружения для Adreno 735 в Winlator:
-          TU_AUTOTUNE_ALGO=profiled
-          TU_DEBUG=noconform
-          # Если в конкретной игре артефакты или просадки, протестируйте по очереди:
-          # TU_DEBUG=noconform,gmem
-          # TU_DEBUG=noconform,sysmem
-          EOF
+          mkdir -p out
+          find . -maxdepth 4 -name "*.zip" -exec cp -v {} out/ \;
+          ls -lh out/
+          if [ -z "$(ls -A out/*.zip 2>/dev/null)" ]; then
+            echo "ERROR: No .zip file was produced!"
+            tail -n 80 wn-drivers/build_log_p.txt || true
+            exit 1
+          fi
 
       - name: Upload Adrenotools Performance ZIP
         uses: actions/upload-artifact@v4
         with:
           name: Turnip-A735-Performance
-          path: |
-            WN-Turnip-*-p_Axxx.zip
-            wn-drivers/**/WN-Turnip-*-p_Axxx.zip
-            A735_Winlator_Env.txt
+          path: out/*.zip
