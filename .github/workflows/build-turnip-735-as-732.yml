@@ -1,4 +1,4 @@
-name: Build Turnip (A735 as A732)
+name: Build Turnip Performance (A735)
 
 on:
   workflow_dispatch:
@@ -7,10 +7,16 @@ on:
         description: 'Mesa branch or tag'
         required: true
         default: 'main'
-      ndk_version:
-        description: 'Android NDK version'
-        required: true
-        default: 'r27c'
+      enable_thin_lto:
+        description: 'Enable ThinLTO (-Db_lto=true -Db_lto_mode=thin)'
+        type: boolean
+        required: false
+        default: true
+      spoof_as_732:
+        description: 'Rename FD735 to FD732 in freedreno_devices.py'
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   build:
@@ -25,94 +31,60 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             meson ninja-build pkg-config python3-mako python3-jinja2 \
-            python3-yaml bison flex glslang-tools patchelf zip unzip curl git
+            python3-yaml bison flex glslang-tools patchelf zip unzip \
+            curl wget git ccache
 
-      - name: Download Android NDK
+      - name: Clone WinNative-Emu/Drivers and Mesa
         run: |
-          NDK_VER="${{ github.event.inputs.ndk_version }}"
-          curl -fsSL "https://dl.google.com/android/repository/android-ndk-${NDK_VER}-linux.zip" -o ndk.zip
-          unzip -q ndk.zip -d "$HOME/android-ndk"
-          rm ndk.zip
-          echo "ANDROID_NDK_HOME=$HOME/android-ndk/android-ndk-${NDK_VER}" >> "$GITHUB_ENV"
-
-      - name: Clone Mesa
-        run: |
+          git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
-            https://gitlab.freedesktop.org/mesa/mesa.git mesa
-          cd mesa
-          echo "MESA_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
-          echo "MESA_VER=$(cat VERSION | tr -d '[:space:]')" >> "$GITHUB_ENV"
+            https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
-      - name: Patch freedreno_devices.py (A735 -> A732/a7xx_gen2)
+      - name: Apply A735 Performance Tweaks
         run: |
-          python3 patch_a735_as_a732.py mesa/src/freedreno/common/freedreno_devices.py
-
-      - name: Create Meson cross file
-        run: |
-          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
-          cat <<EOF > android-aarch64.txt
-          [binaries]
-          ar = '${TOOLCHAIN}/bin/llvm-ar'
-          c = ['ccache', '${TOOLCHAIN}/bin/aarch64-linux-android30-clang']
-          cpp = ['ccache', '${TOOLCHAIN}/bin/aarch64-linux-android30-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
-          c_ld = 'lld'
-          cpp_ld = 'lld'
-          strip = '${TOOLCHAIN}/bin/llvm-strip'
-          pkg-config = ['env', 'PKG_CONFIG_LIBDIR=.', '/usr/bin/pkg-config']
-
-          [host_machine]
-          system = 'android'
-          cpu_family = 'aarch64'
-          cpu = 'armv8'
-          endian = 'little'
-          EOF
-          # Remove ccache wrapper if ccache is not installed
-          if ! command -v ccache >/dev/null 2>&1; then
-            sed -i "s/'ccache', //g" android-aarch64.txt
+          # 1. Enable ThinLTO in build_turnip.sh for faster ir3 shader compilation & lower CPU overhead
+          if [ "${{ github.event.inputs.enable_thin_lto }}" = "true" ]; then
+            if ! grep -q "b_lto" wn-drivers/build_turnip.sh; then
+              sed -i 's/-Dbuildtype=release/-Dbuildtype=release -Db_lto=true -Db_lto_mode=thin/g' wn-drivers/build_turnip.sh
+              echo "Enabled ThinLTO in build_turnip.sh"
+            fi
           fi
 
-      - name: Configure and build Turnip
-        run: |
-          meson setup mesa/build-android mesa \
-            --cross-file "$PWD/android-aarch64.txt" \
-            -Dbuildtype=release \
-            -Dstrip=true \
-            -Dplatforms=android \
-            -Dplatform-sdk-version=34 \
-            -Dandroid-stub=true \
-            -Dandroid-libbacktrace=disabled \
-            -Degl=disabled \
-            -Dgallium-drivers= \
-            -Dvulkan-drivers=freedreno \
-            -Dfreedreno-kmds=kgsl
-          ninja -C mesa/build-android src/freedreno/vulkan/libvulkan_freedreno.so
+          # 2. Tighten KGSL PWR_MAX re-assertion interval (1000 -> 250 submissions) if present
+          if [ -f wn-drivers/patches/apply_perf_variant.py ]; then
+            sed -i 's/1000/250/g' wn-drivers/patches/apply_perf_variant.py || true
+            echo "Adjusted KGSL PWR_MAX refresh interval in apply_perf_variant.py"
+          fi
 
-      - name: Package Adrenotools ZIP
-        run: |
-          mkdir -p pkg
-          cp mesa/build-android/src/freedreno/vulkan/libvulkan_freedreno.so pkg/
-          patchelf --set-soname vulkan.adreno.so pkg/libvulkan_freedreno.so || true
+          # 3. Optional FD735 -> FD732 rename
+          if [ "${{ github.event.inputs.spoof_as_732 }}" = "true" ] && [ -f patch_a735_as_a732.py ]; then
+            python3 patch_a735_as_a732.py wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py
+          fi
 
-          cat <<EOF > pkg/meta.json
-          {
-            "schemaVersion": 1,
-            "name": "Turnip A735-as-A732 (${MESA_VER})",
-            "description": "Mesa Turnip (${MESA_SHA}) mapping Adreno 735 (0x43030B00) to Adreno 732 / a7xx_gen2 profile",
-            "author": "Custom Cloud Build",
-            "packageVersion": "1",
-            "vendor": "Mesa",
-            "driverVersion": "${MESA_VER}-${MESA_SHA}",
-            "minApi": 30,
-            "libraryName": "libvulkan_freedreno.so"
-          }
+      - name: Build Performance (-p) Turnip ZIP
+        run: |
+          cd wn-drivers
+          export MESA_LOCAL_SRC="$PWD/mesa_ref"
+          export BUILD_VARIANTS="p"
+          export BUILD_VERSION="A735-perf"
+          bash build_wn_turnip.sh
+
+      - name: Create Winlator Env Cheatsheet
+        run: |
+          cat <<'EOF' > A735_Winlator_Env.txt
+          # Рекомендуемые переменные окружения для Adreno 735 в Winlator:
+          TU_AUTOTUNE_ALGO=profiled
+          TU_DEBUG=noconform
+          # Если в конкретной игре артефакты или просадки, протестируйте по очереди:
+          # TU_DEBUG=noconform,gmem
+          # TU_DEBUG=noconform,sysmem
           EOF
 
-          OUT_ZIP="Turnip-A735-as-A732-${MESA_VER}-${MESA_SHA}.zip"
-          (cd pkg && zip -9 "../${OUT_ZIP}" libvulkan_freedreno.so meta.json)
-          echo "OUT_ZIP=${OUT_ZIP}" >> "$GITHUB_ENV"
-
-      - name: Upload Adrenotools package
+      - name: Upload Adrenotools Performance ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.OUT_ZIP }}
-          path: ${{ env.OUT_ZIP }}
+          name: Turnip-A735-Performance
+          path: |
+            WN-Turnip-*-p_Axxx.zip
+            wn-drivers/**/WN-Turnip-*-p_Axxx.zip
+            A735_Winlator_Env.txt
