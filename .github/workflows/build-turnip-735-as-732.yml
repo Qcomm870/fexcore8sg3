@@ -7,11 +7,6 @@ on:
         description: 'Mesa branch or tag'
         required: true
         default: 'main'
-      enable_thin_lto:
-        description: 'Enable ThinLTO (-Db_lto=true -Db_lto_mode=thin)'
-        type: boolean
-        required: false
-        default: true
       spoof_as_732:
         description: 'Rename FD735 to FD732 in freedreno_devices.py'
         type: boolean
@@ -42,12 +37,6 @@ jobs:
 
       - name: Apply A735 Performance Tweaks
         run: |
-          if [ "${{ github.event.inputs.enable_thin_lto }}" = "true" ]; then
-            if ! grep -q "b_lto" wn-drivers/build_turnip.sh; then
-              sed -i 's/-Dbuildtype=release/-Dbuildtype=release -Db_lto=true -Db_lto_mode=thin/g' wn-drivers/build_turnip.sh
-            fi
-          fi
-
           if [ -f wn-drivers/patches/apply_perf_variant.py ]; then
             sed -i 's/1000/250/g' wn-drivers/patches/apply_perf_variant.py || true
           fi
