@@ -62,14 +62,18 @@ jobs:
                   f.write(ptxt.replace("1000", "250"))
               print("Updated KGSL PWR_MAX refresh interval: 1000 -> 250.")
 
-          # 3. Add ARMv8.2-A + dotprod + fp16 tuning in build_turnip.sh cross-file if possible
+          # 3. Add ARMv8.2-A + dotprod + fp16 as a separate array item in Meson cross-file
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
           if "-march=armv8.2-a+dotprod+fp16" not in btxt:
               btxt = btxt.replace(
-                  "-fno-exceptions",
-                  "-march=armv8.2-a+dotprod+fp16 -fno-exceptions",
+                  "'-fno-exceptions'",
+                  "'-march=armv8.2-a+dotprod+fp16', '-fno-exceptions'",
+              )
+              btxt = btxt.replace(
+                  '"-fno-exceptions"',
+                  '"-march=armv8.2-a+dotprod+fp16", "-fno-exceptions"',
               )
               with open(bt_sh, "w", encoding="utf-8") as f:
                   f.write(btxt)
