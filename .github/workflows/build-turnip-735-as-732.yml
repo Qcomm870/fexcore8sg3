@@ -33,6 +33,7 @@ jobs:
       - name: Isolate A735 patches, bake env defaults & optimize C/C++/KGSL
         run: |
           python3 - << 'EOF'
+          import os
           import re
 
           # 1. Strip patches meant only for other GPUs (A8xx, A7xx gen1/gen2, 64b atomics)
@@ -62,9 +63,17 @@ jobs:
               print("Updated KGSL PWR_MAX refresh interval: 1000 -> 250.")
 
           # 3. Bake Turnip performance env defaults directly into libvulkan_freedreno.so
-          #    Runs on dlopen() before vkCreateInstance; overwrite=0 keeps manual overrides working.
-          kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_kgsl.cc"
-          with open(kgsl_cc, "r", encoding="utf-8") as f:
+          tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
+          target_cc = None
+          for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
+              p = os.path.join(tu_dir, cand)
+              if os.path.isfile(p):
+                  target_cc = p
+                  break
+          if not target_cc:
+              raise FileNotFoundError(f"No target Turnip .cc file found in {tu_dir}")
+
+          with open(target_cc, "r", encoding="utf-8") as f:
               ktxt = f.read()
           if "a735_bake_default_env" not in ktxt:
               ktxt += """
@@ -76,9 +85,9 @@ jobs:
               setenv("TU_DEBUG", "noconform", 0);
           }
           """
-              with open(kgsl_cc, "w", encoding="utf-8") as f:
+              with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print("Baked Turnip default env vars into tu_kgsl.cc.")
+              print(f"Baked Turnip default env vars into {target_cc}.")
 
           # 4. Add ARMv8.2-A + dotprod + fp16 and disable tracing/debug hooks
           bt_sh = "wn-drivers/build_turnip.sh"
