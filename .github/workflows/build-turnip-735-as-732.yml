@@ -1,4 +1,4 @@
-name: Build Turnip A735 Pure Performance
+name: Build Turnip A735 Balanced+Tweaks
 
 on:
   workflow_dispatch:
@@ -24,19 +24,43 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone WinNative-Emu/Drivers and Mesa
+      - name: Clone WinNative-Emu/Drivers, Vauzi-17/710 and Mesa
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
+          git clone --depth 1 https://github.com/Vauzi-17/710.git vauzi-710
           git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
-      - name: Isolate A735 patches, bake env defaults & optimize C/C++/KGSL
+      - name: Apply A735 pipeline, LRZ, WFI, ir3 & CPU tweaks
         run: |
+          # 1. Apply universal Turnip pipeline/LRZ/WFI/scheduler optimizations from Vauzi-17/710
+          #    (skips GPU-specific 710/720/722/8xx patches; non-fatal if upstream already merged a hunk)
+          VAUZI_DIR="$PWD/vauzi-710"
+          (
+            cd wn-drivers/mesa_ref
+            for script in \
+              31-tu-z-lrz-rescue.py \
+              32-tu-z-texfast.py \
+              55-tu-lrz-dir-change-no-invalidate.py \
+              60-tu-sysmem-wfi-relax.py \
+              61-tu-lrz-fs-sideeffects-no-invalidate.py \
+              62-tu-draw-state-skip-identical.py \
+              63-ir3-sched-prefer-lower-live.py
+            do
+              FOUND=$(find "$VAUZI_DIR" -name "$script" -print -quit)
+              if [ -n "$FOUND" ]; then
+                echo "Applying $script..."
+                python3 "$FOUND" || echo "WARN: $script skipped (context changed or already upstream)"
+              fi
+            done
+          )
+
+          # 2. Isolate WinNative EXTRA_SCRIPT to A735-relevant Android/UBWC fixes only
+          #    and bake Turnip env defaults + ARMv8.2-A CPU flags + disable tracing hooks
           python3 - << 'EOF'
           import os
           import re
 
-          # 1. Strip patches meant only for other GPUs (A8xx, A7xx gen1/gen2, 64b atomics)
           wn_sh = "wn-drivers/build_wn_turnip.sh"
           with open(wn_sh, "r", encoding="utf-8") as f:
               txt = f.read()
@@ -53,16 +77,7 @@ jobs:
                   f.write(txt_new)
               print("Isolated EXTRA_SCRIPT to A735-relevant patches only.")
 
-          # 2. Tighten KGSL PWR_MAX re-assertion interval (1000 -> 250 submissions)
-          perf_py = "wn-drivers/patches/apply_perf_variant.py"
-          with open(perf_py, "r", encoding="utf-8") as f:
-              ptxt = f.read()
-          if "1000" in ptxt:
-              with open(perf_py, "w", encoding="utf-8") as f:
-                  f.write(ptxt.replace("1000", "250"))
-              print("Updated KGSL PWR_MAX refresh interval: 1000 -> 250.")
-
-          # 3. Bake Turnip performance env defaults directly into libvulkan_freedreno.so
+          # Bake Turnip performance defaults into tu_knl_kgsl.cc (or tu_device.cc)
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -89,7 +104,7 @@ jobs:
                   f.write(ktxt)
               print(f"Baked Turnip default env vars into {target_cc}.")
 
-          # 4. Add ARMv8.2-A + dotprod + fp16 and disable tracing/debug hooks
+          # CPU tuning & disable perfetto/valgrind/backtrace
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
@@ -120,12 +135,12 @@ jobs:
               print("Applied C/C++ ARMv8.2-A flags and disabled tracing/debug hooks.")
           EOF
 
-      - name: Build Pure A735 Performance (-p) ZIP
+      - name: Build Balanced (-b) A735 Optimized ZIP
         run: |
           cd wn-drivers
           export MESA_LOCAL_SRC="$PWD/mesa_ref"
-          export BUILD_VARIANTS="p"
-          export BUILD_VERSION="A735-pure-perf"
+          export BUILD_VARIANTS="b"
+          export BUILD_VERSION="A735-opt"
           bash build_wn_turnip.sh
 
       - name: Collect built ZIP
@@ -135,12 +150,12 @@ jobs:
           ls -lh out/
           if [ -z "$(ls -A out/*.zip 2>/dev/null)" ]; then
             echo "ERROR: No .zip file was produced!"
-            tail -n 80 wn-drivers/build_log_p.txt || true
+            tail -n 80 wn-drivers/build_log_b.txt || true
             exit 1
           fi
 
-      - name: Upload Adrenotools A735 Performance ZIP
+      - name: Upload Adrenotools A735 Optimized ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Turnip-A735-Pure-Performance
+          name: Turnip-A735-Optimized
           path: out/*.zip
