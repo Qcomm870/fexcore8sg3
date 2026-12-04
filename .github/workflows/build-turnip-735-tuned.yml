@@ -19,7 +19,7 @@ jobs:
       - name: Cache ccache
         uses: actions/cache@v4
         with:
-          path: ~/.ccache
+          path: ~/.cache/ccache
           key: ccache-turnip-a735-tuned-${{ github.event.inputs.mesa_ref }}-${{ github.run_id }}
           restore-keys: |
             ccache-turnip-a735-tuned-${{ github.event.inputs.mesa_ref }}-
@@ -33,22 +33,31 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply A735 stream, shader, LRZ & compiler optimizations
+      - name: Clone repos & apply A735 stream, shader, UBWC, LRZ & compiler optimizations
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
-          git clone --depth 1 https://github.com/Vauzi-17/710.git vauzi-710
+          git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
           git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
-          # 1. Single-pass index of Vauzi-17/710 patches (avoids repeated find calls)
+          # 1. Extract patches from ALL Vauzi-17/710 branches (main, sw, win, unified, etc.)
+          mkdir -p "$PWD/vauzi-patches"
+          (
+            cd "$PWD/vauzi-710"
+            for br in $(git for-each-ref --format='%(refname:short)' refs/remotes/origin/ | grep -v 'HEAD$'); do
+              git archive "$br" -- patches 2>/dev/null | tar -x -C "$OLDPWD/vauzi-patches" --strip-components=1 || true
+            done
+          )
+
           declare -A VMAP
           while IFS= read -r fpath; do
             VMAP["$(basename "$fpath")"]="$fpath"
-          done < <(find "$PWD/vauzi-710" -type f \( -name "*.py" -o -name "*.patch" \))
+          done < <(find "$PWD/vauzi-patches" "$PWD/vauzi-710" -type f \( -name "*.py" -o -name "*.patch" \))
 
           (
             cd wn-drivers/mesa_ref
             for script in \
+              30-tu-z-mutable.py \
               31-tu-z-lrz-rescue.py \
               32-tu-z-texfast.py \
               55-tu-lrz-dir-change-no-invalidate.py \
@@ -64,6 +73,8 @@ jobs:
                 else
                   echo "[SKIPPED] $script (context changed or already upstream)"
                 fi
+              else
+                echo "[NOT FOUND] $script"
               fi
             done
 
@@ -80,6 +91,8 @@ jobs:
                 else
                   echo "[SKIPPED] $patch_name (context changed or already upstream)"
                 fi
+              else
+                echo "[NOT FOUND] $patch_name"
               fi
             done
           )
@@ -202,6 +215,7 @@ jobs:
 
       - name: Build & Collect Tuned A735 ZIP
         run: |
+          export CCACHE_DIR="$HOME/.cache/ccache"
           cd wn-drivers
           export MESA_LOCAL_SRC="$PWD/mesa_ref"
           export BUILD_VARIANTS="b"
