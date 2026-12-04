@@ -30,7 +30,7 @@ jobs:
           git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
-      - name: Isolate A735 patches & optimize C/C++/KGSL
+      - name: Isolate A735 patches, bake env defaults & optimize C/C++/KGSL
         run: |
           python3 - << 'EOF'
           import re
@@ -61,7 +61,26 @@ jobs:
                   f.write(ptxt.replace("1000", "250"))
               print("Updated KGSL PWR_MAX refresh interval: 1000 -> 250.")
 
-          # 3. Add ARMv8.2-A + dotprod + fp16 and disable tracing/debug hooks
+          # 3. Bake Turnip performance env defaults directly into libvulkan_freedreno.so
+          #    Runs on dlopen() before vkCreateInstance; overwrite=0 keeps manual overrides working.
+          kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_kgsl.cc"
+          with open(kgsl_cc, "r", encoding="utf-8") as f:
+              ktxt = f.read()
+          if "a735_bake_default_env" not in ktxt:
+              ktxt += """
+          #include <stdlib.h>
+          __attribute__((constructor))
+          static void a735_bake_default_env(void) {
+              setenv("TU_AUTOTUNE_ALGO", "profiled", 0);
+              setenv("TU_AUTOTUNE_FLAGS", "small_rp", 0);
+              setenv("TU_DEBUG", "noconform", 0);
+          }
+          """
+              with open(kgsl_cc, "w", encoding="utf-8") as f:
+                  f.write(ktxt)
+              print("Baked Turnip default env vars into tu_kgsl.cc.")
+
+          # 4. Add ARMv8.2-A + dotprod + fp16 and disable tracing/debug hooks
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
