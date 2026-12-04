@@ -1,0 +1,185 @@
+name: Build Turnip A735 Max Performance
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: 'Mesa branch, tag, or commit'
+        required: true
+        default: 'main'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            meson ninja-build pkg-config python3-mako python3-jinja2 \
+            python3-yaml bison flex glslang-tools patchelf zip unzip \
+            curl wget git ccache lld
+
+      - name: Clone WinNative-Emu/Drivers, Vauzi-17/710 and Mesa
+        run: |
+          git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
+          git clone --depth 1 https://github.com/Vauzi-17/710.git vauzi-710
+          git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
+            https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
+
+      - name: Apply A735 Max-Perf patches, LTO, ARMv9-A & Turnip env defaults
+        run: |
+          # 1. Apply universal Turnip pipeline/LRZ/WFI/scheduler/shader-cache optimizations from Vauzi-17/710
+          #    (skips GPU-specific 710/720/722/8xx patches; non-fatal if upstream already merged a hunk)
+          VAUZI_DIR="$PWD/vauzi-710"
+          (
+            cd wn-drivers/mesa_ref
+            for script in \
+              31-tu-z-lrz-rescue.py \
+              32-tu-z-texfast.py \
+              55-tu-lrz-dir-change-no-invalidate.py \
+              60-tu-sysmem-wfi-relax.py \
+              61-tu-lrz-fs-sideeffects-no-invalidate.py \
+              62-tu-draw-state-skip-identical.py \
+              63-ir3-sched-prefer-lower-live.py \
+              65-tu-z-shader-cache.py
+            do
+              FOUND=$(find "$VAUZI_DIR" -name "$script" -print -quit)
+              if [ -n "$FOUND" ]; then
+                echo "Applying $script..."
+                python3 "$FOUND" || echo "WARN: $script skipped (context changed or already upstream)"
+              fi
+            done
+          )
+
+          # 2. Isolate WinNative EXTRA_SCRIPT to A735-relevant Android/UBWC fixes,
+          #    bake Turnip env defaults, and enable ARMv9-A + ThinLTO + -O3
+          python3 - << 'EOF'
+          import os
+          import re
+
+          wn_sh = "wn-drivers/build_wn_turnip.sh"
+          with open(wn_sh, "r", encoding="utf-8") as f:
+              txt = f.read()
+
+          clean_extra = (
+              'export EXTRA_SCRIPT="'
+              'patches/fix_gralloc_flushall.py:'
+              'patches/add_aimapper_gralloc.py:'
+              'patches/add_ubwc_swapchain_usage.py"'
+          )
+          txt_new, n = re.subn(r'export EXTRA_SCRIPT="[^"]*"', clean_extra, txt)
+          if n:
+              with open(wn_sh, "w", encoding="utf-8") as f:
+                  f.write(txt_new)
+              print("Isolated EXTRA_SCRIPT to A735-relevant patches only.")
+
+          # Bake Turnip performance defaults into tu_knl_kgsl.cc (or tu_device.cc / tu_knl.cc)
+          # overwrite=0 lets users/emulators still override any variable at runtime if needed.
+          tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
+          target_cc = None
+          for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
+              p = os.path.join(tu_dir, cand)
+              if os.path.isfile(p):
+                  target_cc = p
+                  break
+          if not target_cc:
+              raise FileNotFoundError(f"No target Turnip .cc file found in {tu_dir}")
+
+          with open(target_cc, "r", encoding="utf-8") as f:
+              ktxt = f.read()
+          if "a735_bake_maxperf_env" not in ktxt:
+              ktxt += """
+          #include <stdlib.h>
+          __attribute__((constructor))
+          static void a735_bake_maxperf_env(void) {
+              setenv("TU_AUTOTUNE_ALGO", "profiled", 0);
+              setenv("TU_AUTOTUNE_FLAGS", "small_rp", 0);
+              setenv("TU_DEBUG", "noconform", 0);
+              setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 0);
+          }
+          """
+              with open(target_cc, "w", encoding="utf-8") as f:
+                  f.write(ktxt)
+              print(f"Baked Turnip default env vars into {target_cc}.")
+
+          # CPU tuning (Snapdragon 8s Gen 3 = Cortex-X4 / A720 / A520, ARMv9-A),
+          # ThinLTO, -O3, NDEBUG, and disable tracing/debug hooks
+          bt_sh = "wn-drivers/build_turnip.sh"
+          with open(bt_sh, "r", encoding="utf-8") as f:
+              btxt = f.read()
+
+          arch_flags = ["-march=armv9-a", "-mtune=cortex-a720", "-O3", "-fno-semantic-interposition"]
+
+          for flag_anchor in ("'-fno-exceptions'", '"-fno-exceptions"'):
+              if flag_anchor in btxt:
+                  q = flag_anchor[0]
+                  injected = ", ".join(f"{q}{fl}{q}" for fl in arch_flags) + f", {flag_anchor}"
+                  btxt = btxt.replace(flag_anchor, injected)
+
+          extra_meson = [
+              "-Doptimization=3",
+              "-Db_ndebug=true",
+              "-Db_lto=true",
+              "-Dperfetto=false",
+              "-Dvalgrind=disabled",
+              "-Dandroid-libbacktrace=disabled",
+              "-Dbuild-tests=false",
+          ]
+          if "-Dc_args" not in btxt:
+              flags_str = " ".join(arch_flags)
+              extra_meson.append(f"-Dc_args='{flags_str}'")
+              extra_meson.append(f"-Dcpp_args='{flags_str}'")
+          else:
+              if "-march=armv9-a" not in btxt:
+                  btxt = re.sub(
+                      r"(-Dc_args=\[)",
+                      r"\1" + ", ".join(f"'{fl}'" for fl in arch_flags) + ", ",
+                      btxt,
+                  )
+                  btxt = re.sub(
+                      r"(-Dcpp_args=\[)",
+                      r"\1" + ", ".join(f"'{fl}'" for fl in arch_flags) + ", ",
+                      btxt,
+                  )
+
+          filtered_meson = [opt for opt in extra_meson if opt.split("=")[0] not in btxt]
+          if filtered_meson:
+              btxt = btxt.replace(
+                  "-Dbuildtype=release",
+                  "-Dbuildtype=release " + " ".join(filtered_meson),
+              )
+
+          with open(bt_sh, "w", encoding="utf-8") as f:
+              f.write(btxt)
+          print("Applied ARMv9-A, Cortex-A720 tuning, -O3, ThinLTO, and disabled tracing/debug hooks.")
+          EOF
+
+      - name: Build Balanced (-b) A735 Optimized ZIP
+        run: |
+          cd wn-drivers
+          export MESA_LOCAL_SRC="$PWD/mesa_ref"
+          export BUILD_VARIANTS="b"
+          export BUILD_VERSION="A735-opt"
+          bash build_wn_turnip.sh
+
+      - name: Collect built ZIP
+        run: |
+          mkdir -p out
+          find . -maxdepth 4 -name "*.zip" -exec cp -v {} out/ \;
+          ls -lh out/
+          if [ -z "$(ls -A out/*.zip 2>/dev/null)" ]; then
+            echo "ERROR: No .zip file was produced!"
+            tail -n 80 wn-drivers/build_log_b.txt || true
+            exit 1
+          fi
+
+      - name: Upload Adrenotools A735 Optimized ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Turnip-A735-Optimized
+          path: out/*.zip
