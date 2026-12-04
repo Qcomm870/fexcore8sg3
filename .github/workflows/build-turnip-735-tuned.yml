@@ -40,10 +40,9 @@ jobs:
           git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
-      - name: Apply surgical A735 GPU-pipeline, texfast, LRZ, ir3 & compiler tuning
+      - name: Apply surgical A735 GPU-stream, shader, dead-code & compiler tuning
         run: |
-          # 1. Apply ONLY lightweight GPU-pipeline / texfast / LRZ / WFI / ir3 occupancy / sample-shading patches
-          #    (excludes 74-tu-cached-coherent-staging to avoid host-cache DDR snooping overhead)
+          # 1. GPU command-stream, LRZ, texfast, ir3 occupancy & sample-shading optimizations
           VAUZI_DIR="$PWD/vauzi-710"
           (
             cd wn-drivers/mesa_ref
@@ -85,8 +84,7 @@ jobs:
           )
 
           # 2. Isolate WinNative EXTRA_SCRIPT to A735-relevant Android/UBWC fixes,
-          #    bake ONLY noconform (drop big_gmem bias so bandwidth autotuner decides freely),
-          #    and inject clean non-duplicated ARMv8.2-A/Cortex-A720 C & C++ flags + strip
+          #    keep ONLY TU_DEBUG=noconform, strip dead sections/layers, and tune C/C++ flags
           python3 - << 'EOF'
           import os
           import re
@@ -107,6 +105,7 @@ jobs:
                   f.write(txt_new)
               print("Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches only.")
 
+          # Bake ONLY TU_DEBUG=noconform (remove unused FD_MESA_DEBUG/autotune overrides)
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -125,12 +124,11 @@ jobs:
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
               setenv("TU_DEBUG", "noconform", 0);
-              setenv("FD_MESA_DEBUG", "noconform", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"Baked clean noconform defaults into {target_cc}.")
+              print(f"Baked clean TU_DEBUG=noconform into {target_cc}.")
 
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
@@ -144,6 +142,8 @@ jobs:
               "-fomit-frame-pointer",
               "-fno-math-errno",
               "-ffp-contract=fast",
+              "-ffunction-sections",
+              "-fdata-sections",
           ]
           quoted_flags = ", ".join(f"'{fl}'" for fl in arch_flags)
 
@@ -155,10 +155,19 @@ jobs:
           ):
               btxt = re.sub(pattern, r"\1" + quoted_flags + ", ", btxt)
 
+          # Strip unused functions/data at link time if link_args arrays exist
+          link_flags = ", ".join(f"'{fl}'" for fl in ("-Wl,-O2", "-Wl,--gc-sections"))
+          for lpattern in (
+              r"(?<!-D)(\bc_link_args\s*=\s*\[)",
+              r"(?<!-D)(\bcpp_link_args\s*=\s*\[)",
+          ):
+              btxt = re.sub(lpattern, r"\1" + link_flags + ", ", btxt)
+
           extra_meson = [
               "-Doptimization=3",
               "-Db_ndebug=true",
               "-Dstrip=true",
+              "-Dvulkan-layers=",
               "-Dperfetto=false",
               "-Dvalgrind=disabled",
               "-Dandroid-libbacktrace=disabled",
@@ -182,7 +191,7 @@ jobs:
               f.write(btxt)
 
           assert "-mtune=cortex-a720" in btxt, "Failed to inject CPU tuning flags into build_turnip.sh"
-          print("Verified ARMv8.2-A + Cortex-A720 C/C++ flags, strip=true, and disabled tracing/debug hooks.")
+          print("Verified ARMv8.2-A + Cortex-A720 C/C++ flags, dead-code stripping, and disabled layers/debug hooks.")
           EOF
 
       - name: Build Tuned A735 ZIP
