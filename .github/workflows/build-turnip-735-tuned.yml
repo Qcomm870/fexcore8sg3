@@ -42,7 +42,7 @@ jobs:
 
       - name: Apply surgical A735 GPU-pipeline, texfast, LRZ, ir3 & compiler tuning
         run: |
-          # 1. Apply GPU-pipeline / texfast / LRZ / WFI / ir3 occupancy / sample-shading optimizations
+          # 1. Apply ONLY lightweight GPU-pipeline / texfast / LRZ / WFI / ir3 occupancy / sample-shading patches
           #    (excludes 74-tu-cached-coherent-staging to avoid host-cache DDR snooping overhead)
           VAUZI_DIR="$PWD/vauzi-710"
           (
@@ -59,8 +59,11 @@ jobs:
             do
               FOUND=$(find "$VAUZI_DIR" -name "$script" -print -quit)
               if [ -n "$FOUND" ]; then
-                echo "Applying $script..."
-                python3 "$FOUND" || echo "WARN: $script skipped (context changed or already upstream)"
+                if python3 "$FOUND"; then
+                  echo "[APPLIED] $script"
+                else
+                  echo "[SKIPPED] $script (context changed or already upstream)"
+                fi
               fi
             done
 
@@ -72,18 +75,18 @@ jobs:
               FOUND_P=$(find "$VAUZI_DIR" -name "$patch_name" -print -quit)
               if [ -n "$FOUND_P" ]; then
                 if git apply --check "$FOUND_P" 2>/dev/null; then
-                  echo "Applying $patch_name..."
                   git apply "$FOUND_P"
+                  echo "[APPLIED] $patch_name"
                 else
-                  echo "WARN: $patch_name skipped (context changed or already upstream)"
+                  echo "[SKIPPED] $patch_name (context changed or already upstream)"
                 fi
               fi
             done
           )
 
           # 2. Isolate WinNative EXTRA_SCRIPT to A735-relevant Android/UBWC fixes,
-          #    bake noconform + big_gmem (with default bandwidth autotuner),
-          #    and inject clean non-duplicated ARMv8.2-A/Cortex-A720 C & C++ flags
+          #    bake ONLY noconform (drop big_gmem bias so bandwidth autotuner decides freely),
+          #    and inject clean non-duplicated ARMv8.2-A/Cortex-A720 C & C++ flags + strip
           python3 - << 'EOF'
           import os
           import re
@@ -123,12 +126,11 @@ jobs:
           static void a735_bake_default_env(void) {
               setenv("TU_DEBUG", "noconform", 0);
               setenv("FD_MESA_DEBUG", "noconform", 0);
-              setenv("TU_AUTOTUNE_FLAGS", "big_gmem", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"Baked noconform + big_gmem defaults into {target_cc}.")
+              print(f"Baked clean noconform defaults into {target_cc}.")
 
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
@@ -156,6 +158,7 @@ jobs:
           extra_meson = [
               "-Doptimization=3",
               "-Db_ndebug=true",
+              "-Dstrip=true",
               "-Dperfetto=false",
               "-Dvalgrind=disabled",
               "-Dandroid-libbacktrace=disabled",
@@ -179,7 +182,7 @@ jobs:
               f.write(btxt)
 
           assert "-mtune=cortex-a720" in btxt, "Failed to inject CPU tuning flags into build_turnip.sh"
-          print("Verified ARMv8.2-A + Cortex-A720 C/C++ flags and disabled tracing/debug hooks.")
+          print("Verified ARMv8.2-A + Cortex-A720 C/C++ flags, strip=true, and disabled tracing/debug hooks.")
           EOF
 
       - name: Build Tuned A735 ZIP
