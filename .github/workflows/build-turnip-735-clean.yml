@@ -88,7 +88,7 @@ jobs:
                   f.write(ktxt)
               print(f"Baked clean noconform defaults into {target_cc}.")
 
-          # 3. Safe CPU tuning for Snapdragon 8s Gen 3 + disable tracing/debug overhead
+          # 3. Safe CPU tuning for Snapdragon 8s Gen 3 (both C and C++ in cross-file & CLI)
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
@@ -102,13 +102,13 @@ jobs:
               "-fno-math-errno",
               "-ffp-contract=fast",
           ]
+          quoted_flags = ", ".join(f"'{fl}'" for fl in arch_flags)
 
-          for flag_anchor in ("'-fno-exceptions'", '"-fno-exceptions"'):
-              if flag_anchor in btxt:
-                  q = flag_anchor[0]
-                  injected = ", ".join(f"{q}{fl}{q}" for fl in arch_flags) + f", {flag_anchor}"
-                  btxt = btxt.replace(flag_anchor, injected)
+          # Inject into Meson cross-file arrays (c_args = [...], cpp_args = [...]) and CLI (-Dc_args=[...])
+          for pattern in (r"(\bc_args\s*=\s*\[)", r"(\bcpp_args\s*=\s*\[)", r"(-Dc_args=\[)", r"(-Dcpp_args=\[)"):
+              btxt = re.sub(pattern, r"\1" + quoted_flags + ", ", btxt)
 
+          # Fallback if -Dc_args is not present anywhere in build_turnip.sh
           extra_meson = [
               "-Doptimization=3",
               "-Db_ndebug=true",
@@ -117,22 +117,12 @@ jobs:
               "-Dandroid-libbacktrace=disabled",
               "-Dbuild-tests=false",
           ]
-          if "-Dc_args" not in btxt:
+          if "c_args" not in btxt:
               flags_str = " ".join(arch_flags)
               extra_meson.append(f"-Dc_args='{flags_str}'")
+          if "cpp_args" not in btxt:
+              flags_str = " ".join(arch_flags)
               extra_meson.append(f"-Dcpp_args='{flags_str}'")
-          else:
-              if "-march=armv8.2-a+dotprod+fp16" not in btxt:
-                  btxt = re.sub(
-                      r"(-Dc_args=\[)",
-                      r"\1" + ", ".join(f"'{fl}'" for fl in arch_flags) + ", ",
-                      btxt,
-                  )
-                  btxt = re.sub(
-                      r"(-Dcpp_args=\[)",
-                      r"\1" + ", ".join(f"'{fl}'" for fl in arch_flags) + ", ",
-                      btxt,
-                  )
 
           filtered_meson = [opt for opt in extra_meson if opt.split("=")[0] not in btxt]
           if filtered_meson:
@@ -143,7 +133,10 @@ jobs:
 
           with open(bt_sh, "w", encoding="utf-8") as f:
               f.write(btxt)
-          print("Applied safe ARMv8.2-A + Cortex-A720 flags and disabled tracing/debug hooks.")
+
+          # Verify flags actually landed in build_turnip.sh
+          assert "-mtune=cortex-a720" in btxt, "Failed to inject CPU tuning flags into build_turnip.sh"
+          print("Verified ARMv8.2-A + Cortex-A720 C/C++ flags and disabled tracing/debug hooks.")
           EOF
 
       - name: Build Clean A735 ZIP
