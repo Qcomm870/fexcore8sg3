@@ -1,4 +1,4 @@
-name: Build Turnip A735 Max Performance (GMEM+Tweaks)
+name: Build Turnip A735 Max Performance
 
 on:
   workflow_dispatch:
@@ -40,7 +40,7 @@ jobs:
           git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
-      - name: Apply A735 GMEM, pipeline, LRZ, WFI, memory, ir3 & CPU tweaks
+      - name: Apply A735 memory, UBWC, prefetch, LRZ, WFI, ir3 & CPU tweaks
         run: |
           # 1. Apply universal Turnip pipeline/LRZ/WFI/scheduler/memory optimizations from Vauzi-17/710
           VAUZI_DIR="$PWD/vauzi-710"
@@ -63,10 +63,27 @@ jobs:
                 python3 "$FOUND" || echo "WARN: $script skipped (context changed or already upstream)"
               fi
             done
+
+            # Apply safe memory/UBWC/descriptor-prefetch patches from Vauzi-17/710 if context matches
+            for patch_name in \
+              01-u_gralloc-always-use-ubwc-detection.patch \
+              7c14092ffb50622f78f9c466d92f2a6c0fce71a7.patch \
+              ec5a9a6d86133c45d3e42bd3583ba3ad9572c3a2.patch
+            do
+              FOUND_P=$(find "$VAUZI_DIR" -name "$patch_name" -print -quit)
+              if [ -n "$FOUND_P" ]; then
+                if git apply --check "$FOUND_P" 2>/dev/null; then
+                  echo "Applying $patch_name..."
+                  git apply "$FOUND_P"
+                else
+                  echo "WARN: $patch_name skipped (context changed or already upstream)"
+                fi
+              fi
+            done
           )
 
           # 2. Isolate WinNative EXTRA_SCRIPT to A735-relevant Android/UBWC fixes only,
-          #    bake GMEM+noconform defaults, and apply safe ARMv8.2-A/Cortex-A720 CPU flags
+          #    bake bandwidth+big_gmem+noconform defaults, and apply safe ARMv8.2-A/Cortex-A720 CPU flags
           python3 - << 'EOF'
           import os
           import re
@@ -87,8 +104,7 @@ jobs:
                   f.write(txt_new)
               print("Isolated EXTRA_SCRIPT to A735-relevant patches only.")
 
-          # Bake GMEM + noconform + big_gmem defaults into tu_knl_kgsl.cc (or tu_device.cc / tu_knl.cc)
-          # overwrite=0 lets Winlator/emulators still override any variable per game.
+          # Bake bandwidth autotune + big_gmem + noconform (avoids hard-forcing GMEM on small passes)
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -106,14 +122,15 @@ jobs:
           #include <stdlib.h>
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
-              setenv("TU_DEBUG", "gmem,noconform", 0);
+              setenv("TU_DEBUG", "noconform", 0);
+              setenv("TU_AUTOTUNE_ALGO", "bandwidth", 0);
               setenv("TU_AUTOTUNE_FLAGS", "big_gmem", 0);
               setenv("FD_MESA_DEBUG", "noconform", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"Baked GMEM + noconform + big_gmem defaults into {target_cc}.")
+              print(f"Baked bandwidth + big_gmem + noconform defaults into {target_cc}.")
 
           # Safe CPU tuning (ARMv8.2-A NEON without SVE SIGILL + Cortex-A720 scheduling),
           # -O3, NDEBUG, and disable tracing/debug hooks
