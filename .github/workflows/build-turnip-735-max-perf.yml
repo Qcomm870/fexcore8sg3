@@ -1,4 +1,4 @@
-name: Build Turnip A735 Max Performance
+name: Build Turnip A735 Balanced+Tweaks
 
 on:
   workflow_dispatch:
@@ -31,7 +31,7 @@ jobs:
           sudo apt-get install -y \
             meson ninja-build pkg-config python3-mako python3-jinja2 \
             python3-yaml bison flex glslang-tools patchelf zip unzip \
-            curl wget git ccache lld
+            curl wget git ccache
 
       - name: Clone WinNative-Emu/Drivers, Vauzi-17/710 and Mesa
         run: |
@@ -40,10 +40,10 @@ jobs:
           git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
-      - name: Apply A735 patches, ARMv9-A/Cortex-A720 flags & Turnip env defaults
+      - name: Apply A735 pipeline, LRZ, WFI, ir3 & CPU tweaks
         run: |
-          # 1. Apply universal Turnip pipeline/LRZ/WFI/scheduler/shader-cache optimizations from Vauzi-17/710
-          #    (skips GPU-specific 710/720/722/8xx patches; non-fatal if upstream already merged a hunk)
+          # 1. Apply universal Turnip pipeline/LRZ/WFI/scheduler optimizations from Vauzi-17/710
+          #    (skips GPU-specific 710/720/722/8xx patches and experimental shader-cache hooks)
           VAUZI_DIR="$PWD/vauzi-710"
           (
             cd wn-drivers/mesa_ref
@@ -54,8 +54,7 @@ jobs:
               60-tu-sysmem-wfi-relax.py \
               61-tu-lrz-fs-sideeffects-no-invalidate.py \
               62-tu-draw-state-skip-identical.py \
-              63-ir3-sched-prefer-lower-live.py \
-              65-tu-z-shader-cache.py
+              63-ir3-sched-prefer-lower-live.py
             do
               FOUND=$(find "$VAUZI_DIR" -name "$script" -print -quit)
               if [ -n "$FOUND" ]; then
@@ -63,22 +62,10 @@ jobs:
                 python3 "$FOUND" || echo "WARN: $script skipped (context changed or already upstream)"
               fi
             done
-
-            # Also try safe DXVK/Winlator-friendly performance patches from Vauzi-17/710 if present
-            for pattern in "*prefetch*.patch" "*cached-coherent*.patch" "*lrz-reuse-dont-care*.patch"; do
-              while IFS= read -r pfile; do
-                if git apply --check "$pfile" 2>/dev/null; then
-                  echo "Applying $(basename "$pfile")..."
-                  git apply "$pfile"
-                else
-                  echo "WARN: $(basename "$pfile") skipped (context changed or already upstream)"
-                fi
-              done < <(find "$VAUZI_DIR" -type f -name "$pattern" | sort)
-            done
           )
 
-          # 2. Isolate WinNative EXTRA_SCRIPT to A735-relevant Android/UBWC fixes,
-          #    bake Turnip env defaults, and enable ARMv9-A + Cortex-A720 + -O3 (without LTO, which Mesa blocks)
+          # 2. Isolate WinNative EXTRA_SCRIPT to A735-relevant Android/UBWC fixes only
+          #    and bake Turnip env defaults + safe ARMv8.2-A/Cortex-A720 CPU flags + disable tracing hooks
           python3 - << 'EOF'
           import os
           import re
@@ -99,8 +86,7 @@ jobs:
                   f.write(txt_new)
               print("Isolated EXTRA_SCRIPT to A735-relevant patches only.")
 
-          # Bake Turnip performance defaults into tu_knl_kgsl.cc (or tu_device.cc / tu_knl.cc)
-          # overwrite=0 lets users/emulators still override any variable at runtime if needed.
+          # Bake Turnip performance defaults into tu_knl_kgsl.cc (or tu_device.cc)
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -113,37 +99,31 @@ jobs:
 
           with open(target_cc, "r", encoding="utf-8") as f:
               ktxt = f.read()
-          if "a735_bake_maxperf_env" not in ktxt:
+          if "a735_bake_default_env" not in ktxt:
               ktxt += """
           #include <stdlib.h>
           __attribute__((constructor))
-          static void a735_bake_maxperf_env(void) {
+          static void a735_bake_default_env(void) {
               setenv("TU_AUTOTUNE_ALGO", "profiled", 0);
               setenv("TU_AUTOTUNE_FLAGS", "small_rp", 0);
               setenv("TU_DEBUG", "noconform", 0);
-              setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
-              setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
               print(f"Baked Turnip default env vars into {target_cc}.")
 
-          # CPU tuning (Snapdragon 8s Gen 3 = Cortex-X4 / A720 / A520, ARMv9-A),
-          # -O3, NDEBUG, shader-cache enabled, and disable tracing/debug hooks.
-          # Note: Mesa explicitly forbids -Db_lto=true in meson.build.
+          # Safe CPU tuning (ARMv8.2-A NEON without SVE SIGILL + Cortex-A720 scheduling),
+          # -O3, NDEBUG, and disable tracing/debug hooks
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
 
           arch_flags = [
-              "-march=armv9-a",
+              "-march=armv8.2-a+dotprod+fp16",
               "-mtune=cortex-a720",
               "-O3",
-              "-fno-semantic-interposition",
-              "-fomit-frame-pointer",
               "-fno-math-errno",
-              "-ffp-contract=fast",
           ]
 
           for flag_anchor in ("'-fno-exceptions'", '"-fno-exceptions"'):
@@ -155,8 +135,6 @@ jobs:
           extra_meson = [
               "-Doptimization=3",
               "-Db_ndebug=true",
-              "-Dshader-cache=enabled",
-              "-Dshader-cache-default=true",
               "-Dperfetto=false",
               "-Dvalgrind=disabled",
               "-Dandroid-libbacktrace=disabled",
@@ -167,7 +145,7 @@ jobs:
               extra_meson.append(f"-Dc_args='{flags_str}'")
               extra_meson.append(f"-Dcpp_args='{flags_str}'")
           else:
-              if "-march=armv9-a" not in btxt:
+              if "-march=armv8.2-a+dotprod+fp16" not in btxt:
                   btxt = re.sub(
                       r"(-Dc_args=\[)",
                       r"\1" + ", ".join(f"'{fl}'" for fl in arch_flags) + ", ",
@@ -188,7 +166,7 @@ jobs:
 
           with open(bt_sh, "w", encoding="utf-8") as f:
               f.write(btxt)
-          print("Applied ARMv9-A, Cortex-A720 tuning, -O3, shader-cache defaults, and disabled tracing/debug hooks.")
+          print("Applied safe ARMv8.2-A + Cortex-A720 flags and disabled tracing/debug hooks.")
           EOF
 
       - name: Build Balanced (-b) A735 Optimized ZIP
