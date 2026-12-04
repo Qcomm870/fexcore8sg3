@@ -33,17 +33,19 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone WinNative-Emu/Drivers, Vauzi-17/710 and Mesa
+      - name: Clone repos & apply A735 stream, shader, LRZ & compiler optimizations
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 https://github.com/Vauzi-17/710.git vauzi-710
           git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
-      - name: Apply surgical A735 GPU-stream, shader, dead-code & compiler tuning
-        run: |
-          # 1. GPU command-stream, LRZ, texfast, ir3 occupancy & sample-shading optimizations
-          VAUZI_DIR="$PWD/vauzi-710"
+          # 1. Single-pass index of Vauzi-17/710 patches (avoids repeated find calls)
+          declare -A VMAP
+          while IFS= read -r fpath; do
+            VMAP["$(basename "$fpath")"]="$fpath"
+          done < <(find "$PWD/vauzi-710" -type f \( -name "*.py" -o -name "*.patch" \))
+
           (
             cd wn-drivers/mesa_ref
             for script in \
@@ -56,9 +58,8 @@ jobs:
               63-ir3-sched-prefer-lower-live.py \
               75-tu-sample-shading-gate.py
             do
-              FOUND=$(find "$VAUZI_DIR" -name "$script" -print -quit)
-              if [ -n "$FOUND" ]; then
-                if python3 "$FOUND"; then
+              if [ -n "${VMAP[$script]:-}" ]; then
+                if python3 "${VMAP[$script]}"; then
                   echo "[APPLIED] $script"
                 else
                   echo "[SKIPPED] $script (context changed or already upstream)"
@@ -68,13 +69,13 @@ jobs:
 
             for patch_name in \
               01-u_gralloc-always-use-ubwc-detection.patch \
+              02-tu-lrz-reuse-dont-care-in-sysmem.patch \
               7c14092ffb50622f78f9c466d92f2a6c0fce71a7.patch \
               ec5a9a6d86133c45d3e42bd3583ba3ad9572c3a2.patch
             do
-              FOUND_P=$(find "$VAUZI_DIR" -name "$patch_name" -print -quit)
-              if [ -n "$FOUND_P" ]; then
-                if git apply --check "$FOUND_P" 2>/dev/null; then
-                  git apply "$FOUND_P"
+              if [ -n "${VMAP[$patch_name]:-}" ]; then
+                if git apply --check "${VMAP[$patch_name]}" 2>/dev/null; then
+                  git apply "${VMAP[$patch_name]}"
                   echo "[APPLIED] $patch_name"
                 else
                   echo "[SKIPPED] $patch_name (context changed or already upstream)"
@@ -83,8 +84,8 @@ jobs:
             done
           )
 
-          # 2. Isolate WinNative EXTRA_SCRIPT to A735-relevant Android/UBWC fixes,
-          #    keep ONLY TU_DEBUG=noconform, strip dead sections/layers, and tune C/C++ flags
+          # 2. Isolate WinNative EXTRA_SCRIPT, bake minimal noconform/cache defaults,
+          #    strip unused Mesa subsystems, and apply ARMv8.2-A/Cortex-A720 C/C++ flags
           python3 - << 'EOF'
           import os
           import re
@@ -105,7 +106,6 @@ jobs:
                   f.write(txt_new)
               print("Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches only.")
 
-          # Bake ONLY TU_DEBUG=noconform (remove unused FD_MESA_DEBUG/autotune overrides)
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -124,11 +124,12 @@ jobs:
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
               setenv("TU_DEBUG", "noconform", 0);
+              setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"Baked clean TU_DEBUG=noconform into {target_cc}.")
+              print(f"Baked TU_DEBUG=noconform + 2G cache cap into {target_cc}.")
 
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
@@ -155,7 +156,6 @@ jobs:
           ):
               btxt = re.sub(pattern, r"\1" + quoted_flags + ", ", btxt)
 
-          # Strip unused functions/data at link time if link_args arrays exist
           link_flags = ", ".join(f"'{fl}'" for fl in ("-Wl,-O2", "-Wl,--gc-sections"))
           for lpattern in (
               r"(?<!-D)(\bc_link_args\s*=\s*\[)",
@@ -168,6 +168,12 @@ jobs:
               "-Db_ndebug=true",
               "-Dstrip=true",
               "-Dvulkan-layers=",
+              "-Dgallium-drivers=",
+              "-Dllvm=disabled",
+              "-Dopengl=false",
+              "-Dgbm=disabled",
+              "-Degl=disabled",
+              "-Dglx=disabled",
               "-Dperfetto=false",
               "-Dvalgrind=disabled",
               "-Dandroid-libbacktrace=disabled",
@@ -191,10 +197,10 @@ jobs:
               f.write(btxt)
 
           assert "-mtune=cortex-a720" in btxt, "Failed to inject CPU tuning flags into build_turnip.sh"
-          print("Verified ARMv8.2-A + Cortex-A720 C/C++ flags, dead-code stripping, and disabled layers/debug hooks.")
+          print("Verified ARMv8.2-A + Cortex-A720 C/C++ flags, dead-code stripping, and disabled unused Mesa subsystems.")
           EOF
 
-      - name: Build Tuned A735 ZIP
+      - name: Build & Collect Tuned A735 ZIP
         run: |
           cd wn-drivers
           export MESA_LOCAL_SRC="$PWD/mesa_ref"
@@ -202,8 +208,7 @@ jobs:
           export BUILD_VERSION="A735-tuned"
           bash build_wn_turnip.sh
 
-      - name: Collect built ZIP
-        run: |
+          cd ..
           mkdir -p out
           find . -maxdepth 4 -name "*.zip" -exec cp -v {} out/ \;
           ls -lh out/
