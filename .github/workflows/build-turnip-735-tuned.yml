@@ -40,14 +40,16 @@ jobs:
           git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
-      - name: Apply surgical A735 GPU-pipeline, LRZ, ir3 & compiler tuning
+      - name: Apply surgical A735 GPU-pipeline, texfast, LRZ, ir3 & compiler tuning
         run: |
-          # 1. Apply ONLY pure GPU-pipeline / LRZ / WFI / ir3 occupancy / sample-shading optimizations
-          #    (excludes 74-tu-cached-coherent-staging & 31/32 to keep host-memory clean)
+          # 1. Apply GPU-pipeline / texfast / LRZ / WFI / ir3 occupancy / sample-shading optimizations
+          #    (excludes 74-tu-cached-coherent-staging to avoid host-cache DDR snooping overhead)
           VAUZI_DIR="$PWD/vauzi-710"
           (
             cd wn-drivers/mesa_ref
             for script in \
+              31-tu-z-lrz-rescue.py \
+              32-tu-z-texfast.py \
               55-tu-lrz-dir-change-no-invalidate.py \
               60-tu-sysmem-wfi-relax.py \
               61-tu-lrz-fs-sideeffects-no-invalidate.py \
@@ -102,7 +104,6 @@ jobs:
                   f.write(txt_new)
               print("Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches only.")
 
-          # Bake minimal noconform + big_gmem defaults (keeps default bandwidth autotuner)
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -129,7 +130,6 @@ jobs:
                   f.write(ktxt)
               print(f"Baked noconform + big_gmem defaults into {target_cc}.")
 
-          # Safe CPU tuning for Snapdragon 8s Gen 3 (single-pass non-duplicated injection)
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
