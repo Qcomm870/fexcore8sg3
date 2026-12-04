@@ -1,4 +1,4 @@
-name: Build Turnip A735 Balanced+Tweaks
+name: Build Turnip A735 Max Performance (GMEM+Tweaks)
 
 on:
   workflow_dispatch:
@@ -40,7 +40,7 @@ jobs:
           git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
-      - name: Apply A735 pipeline, LRZ, WFI, memory, ir3 & CPU tweaks
+      - name: Apply A735 GMEM, pipeline, LRZ, WFI, memory, ir3 & CPU tweaks
         run: |
           # 1. Apply universal Turnip pipeline/LRZ/WFI/scheduler/memory optimizations from Vauzi-17/710
           VAUZI_DIR="$PWD/vauzi-710"
@@ -66,8 +66,7 @@ jobs:
           )
 
           # 2. Isolate WinNative EXTRA_SCRIPT to A735-relevant Android/UBWC fixes only,
-          #    use default bandwidth autotune (drop profiled+small_rp overhead),
-          #    and apply safe ARMv8.2-A/Cortex-A720 CPU flags + disable tracing hooks
+          #    bake GMEM+noconform defaults, and apply safe ARMv8.2-A/Cortex-A720 CPU flags
           python3 - << 'EOF'
           import os
           import re
@@ -88,7 +87,8 @@ jobs:
                   f.write(txt_new)
               print("Isolated EXTRA_SCRIPT to A735-relevant patches only.")
 
-          # Bake ONLY TU_DEBUG=noconform (keep Mesa's default bandwidth autotune without profiled/small_rp overhead)
+          # Bake GMEM + noconform + big_gmem defaults into tu_knl_kgsl.cc (or tu_device.cc / tu_knl.cc)
+          # overwrite=0 lets Winlator/emulators still override any variable per game.
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -106,12 +106,14 @@ jobs:
           #include <stdlib.h>
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
-              setenv("TU_DEBUG", "noconform", 0);
+              setenv("TU_DEBUG", "gmem,noconform", 0);
+              setenv("TU_AUTOTUNE_FLAGS", "big_gmem", 0);
+              setenv("FD_MESA_DEBUG", "noconform", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"Baked TU_DEBUG=noconform into {target_cc}.")
+              print(f"Baked GMEM + noconform + big_gmem defaults into {target_cc}.")
 
           # Safe CPU tuning (ARMv8.2-A NEON without SVE SIGILL + Cortex-A720 scheduling),
           # -O3, NDEBUG, and disable tracing/debug hooks
@@ -123,7 +125,10 @@ jobs:
               "-march=armv8.2-a+dotprod+fp16",
               "-mtune=cortex-a720",
               "-O3",
+              "-fno-semantic-interposition",
+              "-fomit-frame-pointer",
               "-fno-math-errno",
+              "-ffp-contract=fast",
           ]
 
           for flag_anchor in ("'-fno-exceptions'", '"-fno-exceptions"'):
