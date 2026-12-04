@@ -1,0 +1,172 @@
+name: Build Turnip A735 Clean
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: 'Mesa branch, tag, or commit'
+        required: true
+        default: 'main'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-turnip-a735-clean-${{ github.event.inputs.mesa_ref }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-turnip-a735-clean-${{ github.event.inputs.mesa_ref }}-
+            ccache-turnip-a735-clean-
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            meson ninja-build pkg-config python3-mako python3-jinja2 \
+            python3-yaml bison flex glslang-tools patchelf zip unzip \
+            curl wget git ccache
+
+      - name: Clone WinNative-Emu/Drivers and Mesa
+        run: |
+          git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
+          git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
+            https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
+
+      - name: Configure clean A735 patches and compiler flags
+        run: |
+          python3 - << 'EOF'
+          import os
+          import re
+
+          # 1. Keep ONLY A735-relevant Android/UBWC fixes from WinNative-Emu/Drivers
+          wn_sh = "wn-drivers/build_wn_turnip.sh"
+          with open(wn_sh, "r", encoding="utf-8") as f:
+              txt = f.read()
+
+          clean_extra = (
+              'export EXTRA_SCRIPT="'
+              'patches/fix_gralloc_flushall.py:'
+              'patches/add_aimapper_gralloc.py:'
+              'patches/add_ubwc_swapchain_usage.py"'
+          )
+          txt_new, n = re.subn(r'export EXTRA_SCRIPT="[^"]*"', clean_extra, txt)
+          if n:
+              with open(wn_sh, "w", encoding="utf-8") as f:
+                  f.write(txt_new)
+              print("Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches only.")
+
+          # 2. Bake minimal noconform defaults (let upstream A735 bandwidth autotuner decide GMEM/SYSMEM)
+          tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
+          target_cc = None
+          for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
+              p = os.path.join(tu_dir, cand)
+              if os.path.isfile(p):
+                  target_cc = p
+                  break
+          if not target_cc:
+              raise FileNotFoundError(f"No target Turnip .cc file found in {tu_dir}")
+
+          with open(target_cc, "r", encoding="utf-8") as f:
+              ktxt = f.read()
+          if "a735_bake_default_env" not in ktxt:
+              ktxt += """
+          #include <stdlib.h>
+          __attribute__((constructor))
+          static void a735_bake_default_env(void) {
+              setenv("TU_DEBUG", "noconform", 0);
+              setenv("FD_MESA_DEBUG", "noconform", 0);
+          }
+          """
+              with open(target_cc, "w", encoding="utf-8") as f:
+                  f.write(ktxt)
+              print(f"Baked clean noconform defaults into {target_cc}.")
+
+          # 3. Safe CPU tuning for Snapdragon 8s Gen 3 + disable tracing/debug overhead
+          bt_sh = "wn-drivers/build_turnip.sh"
+          with open(bt_sh, "r", encoding="utf-8") as f:
+              btxt = f.read()
+
+          arch_flags = [
+              "-march=armv8.2-a+dotprod+fp16",
+              "-mtune=cortex-a720",
+              "-O3",
+              "-fno-semantic-interposition",
+              "-fomit-frame-pointer",
+              "-fno-math-errno",
+              "-ffp-contract=fast",
+          ]
+
+          for flag_anchor in ("'-fno-exceptions'", '"-fno-exceptions"'):
+              if flag_anchor in btxt:
+                  q = flag_anchor[0]
+                  injected = ", ".join(f"{q}{fl}{q}" for fl in arch_flags) + f", {flag_anchor}"
+                  btxt = btxt.replace(flag_anchor, injected)
+
+          extra_meson = [
+              "-Doptimization=3",
+              "-Db_ndebug=true",
+              "-Dperfetto=false",
+              "-Dvalgrind=disabled",
+              "-Dandroid-libbacktrace=disabled",
+              "-Dbuild-tests=false",
+          ]
+          if "-Dc_args" not in btxt:
+              flags_str = " ".join(arch_flags)
+              extra_meson.append(f"-Dc_args='{flags_str}'")
+              extra_meson.append(f"-Dcpp_args='{flags_str}'")
+          else:
+              if "-march=armv8.2-a+dotprod+fp16" not in btxt:
+                  btxt = re.sub(
+                      r"(-Dc_args=\[)",
+                      r"\1" + ", ".join(f"'{fl}'" for fl in arch_flags) + ", ",
+                      btxt,
+                  )
+                  btxt = re.sub(
+                      r"(-Dcpp_args=\[)",
+                      r"\1" + ", ".join(f"'{fl}'" for fl in arch_flags) + ", ",
+                      btxt,
+                  )
+
+          filtered_meson = [opt for opt in extra_meson if opt.split("=")[0] not in btxt]
+          if filtered_meson:
+              btxt = btxt.replace(
+                  "-Dbuildtype=release",
+                  "-Dbuildtype=release " + " ".join(filtered_meson),
+              )
+
+          with open(bt_sh, "w", encoding="utf-8") as f:
+              f.write(btxt)
+          print("Applied safe ARMv8.2-A + Cortex-A720 flags and disabled tracing/debug hooks.")
+          EOF
+
+      - name: Build Clean A735 ZIP
+        run: |
+          cd wn-drivers
+          export MESA_LOCAL_SRC="$PWD/mesa_ref"
+          export BUILD_VARIANTS="b"
+          export BUILD_VERSION="A735-clean"
+          bash build_wn_turnip.sh
+
+      - name: Collect built ZIP
+        run: |
+          mkdir -p out
+          find . -maxdepth 4 -name "*.zip" -exec cp -v {} out/ \;
+          ls -lh out/
+          if [ -z "$(ls -A out/*.zip 2>/dev/null)" ]; then
+            echo "ERROR: No .zip file was produced!"
+            tail -n 80 wn-drivers/build_log_b.txt || true
+            exit 1
+          fi
+
+      - name: Upload Adrenotools A735 Clean ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Turnip-A735-Clean
+          path: out/*.zip
