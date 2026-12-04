@@ -43,9 +43,6 @@ jobs:
       - name: Apply A735 pipeline, LRZ, WFI, memory, ir3 & CPU tweaks
         run: |
           # 1. Apply universal Turnip pipeline/LRZ/WFI/scheduler/memory optimizations from Vauzi-17/710
-          #    - 74-tu-cached-coherent-staging.py: cached-coherent memory for faster CPU<->GPU staging
-          #    - 75-tu-sample-shading-gate.py: prevent unnecessary per-sample shading bandwidth/fillrate cost
-          #    (skips GPU-specific 710/720/722/8xx patches; non-fatal if upstream already merged a hunk)
           VAUZI_DIR="$PWD/vauzi-710"
           (
             cd wn-drivers/mesa_ref
@@ -68,8 +65,9 @@ jobs:
             done
           )
 
-          # 2. Isolate WinNative EXTRA_SCRIPT to A735-relevant Android/UBWC fixes only
-          #    and bake Turnip env defaults + safe ARMv8.2-A/Cortex-A720 CPU flags + disable tracing hooks
+          # 2. Isolate WinNative EXTRA_SCRIPT to A735-relevant Android/UBWC fixes only,
+          #    use default bandwidth autotune (drop profiled+small_rp overhead),
+          #    and apply safe ARMv8.2-A/Cortex-A720 CPU flags + disable tracing hooks
           python3 - << 'EOF'
           import os
           import re
@@ -90,7 +88,7 @@ jobs:
                   f.write(txt_new)
               print("Isolated EXTRA_SCRIPT to A735-relevant patches only.")
 
-          # Bake Turnip performance defaults into tu_knl_kgsl.cc (or tu_device.cc)
+          # Bake ONLY TU_DEBUG=noconform (keep Mesa's default bandwidth autotune without profiled/small_rp overhead)
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -108,14 +106,12 @@ jobs:
           #include <stdlib.h>
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
-              setenv("TU_AUTOTUNE_ALGO", "profiled", 0);
-              setenv("TU_AUTOTUNE_FLAGS", "small_rp", 0);
               setenv("TU_DEBUG", "noconform", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"Baked Turnip default env vars into {target_cc}.")
+              print(f"Baked TU_DEBUG=noconform into {target_cc}.")
 
           # Safe CPU tuning (ARMv8.2-A NEON without SVE SIGILL + Cortex-A720 scheduling),
           # -O3, NDEBUG, and disable tracing/debug hooks
