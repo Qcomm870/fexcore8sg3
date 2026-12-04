@@ -40,10 +40,12 @@ jobs:
           git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
-      - name: Apply A735 pipeline, LRZ, WFI, ir3 & CPU tweaks
+      - name: Apply A735 pipeline, LRZ, WFI, memory, ir3 & CPU tweaks
         run: |
-          # 1. Apply universal Turnip pipeline/LRZ/WFI/scheduler optimizations from Vauzi-17/710
-          #    (skips GPU-specific 710/720/722/8xx patches and experimental shader-cache hooks)
+          # 1. Apply universal Turnip pipeline/LRZ/WFI/scheduler/memory optimizations from Vauzi-17/710
+          #    - 74-tu-cached-coherent-staging.py: cached-coherent memory for faster CPU<->GPU staging
+          #    - 75-tu-sample-shading-gate.py: prevent unnecessary per-sample shading bandwidth/fillrate cost
+          #    (skips GPU-specific 710/720/722/8xx patches; non-fatal if upstream already merged a hunk)
           VAUZI_DIR="$PWD/vauzi-710"
           (
             cd wn-drivers/mesa_ref
@@ -54,7 +56,9 @@ jobs:
               60-tu-sysmem-wfi-relax.py \
               61-tu-lrz-fs-sideeffects-no-invalidate.py \
               62-tu-draw-state-skip-identical.py \
-              63-ir3-sched-prefer-lower-live.py
+              63-ir3-sched-prefer-lower-live.py \
+              74-tu-cached-coherent-staging.py \
+              75-tu-sample-shading-gate.py
             do
               FOUND=$(find "$VAUZI_DIR" -name "$script" -print -quit)
               if [ -n "$FOUND" ]; then
