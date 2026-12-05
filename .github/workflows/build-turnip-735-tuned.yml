@@ -61,11 +61,11 @@ jobs:
               31-tu-z-lrz-rescue.py \
               32-tu-z-texfast.py \
               36-tu-z-sysmem-only.py \
-              55-tu-lrz-dir-change-no-invalidate.py \
               60-tu-sysmem-wfi-relax.py \
               61-tu-lrz-fs-sideeffects-no-invalidate.py \
               62-tu-draw-state-skip-identical.py \
               63-ir3-sched-prefer-lower-live.py \
+              65-tu-z-shader-cache.py \
               71-tu-lrz-no-sticky-stencil-disable.py \
               73-tu-vb-dedup.py \
               74-tu-cached-coherent-staging.py \
@@ -84,6 +84,8 @@ jobs:
 
             for patch_name in \
               01-u_gralloc-always-use-ubwc-detection.patch \
+              02-tu-lrz-reuse-dont-care-in-sysmem.patch \
+              09-tu-ir3-subgroup-half-warp.patch \
               7c14092ffb50622f78f9c466d92f2a6c0fce71a7.patch \
               ec5a9a6d86133c45d3e42bd3583ba3ad9572c3a2.patch
             do
@@ -101,7 +103,8 @@ jobs:
           )
 
           # 2. Verify FD735 chip_id (0x07030501), check MR 44838 KGSL timeline fix,
-          #    isolate WinNative EXTRA_SCRIPT, bake defaults, and strip unused Mesa subsystems
+          #    strip A6XX/A8XX dispatch in TU_CALLX if matched, isolate EXTRA_SCRIPT,
+          #    bake defaults, and apply ARMv8.2-A/Cortex-A720 + ThinLTO flags
           python3 - << 'EOF'
           import os
           import re
@@ -138,7 +141,33 @@ jobs:
               else:
                   print("[WARNING] kgsl_poll_timestamp missing; mesa_ref may lack MR 44838 timeline fix.")
 
-          # --- C. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
+          # --- C. Safe A7XX-only dead-code hint in TU_CALLX (tu_common.h) ---
+          tu_common_h = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_common.h"
+          if os.path.isfile(tu_common_h):
+              with open(tu_common_h, "r", encoding="utf-8") as f:
+                  ch_txt = f.read()
+              # Match standard TU_CALLX macro with A6XX/A7XX/A8XX branches
+              callx_pat = re.compile(
+                  r'(#define\s+TU_CALLX\([^)]+\)\s*\\\n'
+                  r'\s*switch\s*\([^\n]+\)\s*\{\s*\\\n)'
+                  r'\s*case\s+A6XX:[^\n]*\\\n'
+                  r'(\s*case\s+A7XX:[^\n]*\\\n)'
+                  r'\s*case\s+A8XX:[^\n]*\\\n',
+                  re.MULTILINE
+              )
+              new_ch, cnt = callx_pat.subn(
+                  r'\1   case A6XX: __builtin_unreachable(); \\\n\2   case A8XX: __builtin_unreachable(); \\\n',
+                  ch_txt,
+                  count=1,
+              )
+              if cnt:
+                  with open(tu_common_h, "w", encoding="utf-8") as f:
+                      f.write(new_ch)
+                  print("[APPLIED] Pruned A6XX/A8XX instantiations in TU_CALLX (tu_common.h).")
+              else:
+                  print("[SKIPPED] TU_CALLX pattern did not match in tu_common.h (safe fallback).")
+
+          # --- D. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
           wn_sh = "wn-drivers/build_wn_turnip.sh"
           with open(wn_sh, "r", encoding="utf-8") as f:
               txt = f.read()
@@ -155,7 +184,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- D. Bake sysmem / autotune fallback env without GPU clock forcing ---
+          # --- E. Bake sysmem / autotune fallback env without GPU clock forcing ---
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -182,7 +211,7 @@ jobs:
                   f.write(ktxt)
               print(f"[APPLIED] Baked default sysmem/autotune env into {target_cc}.")
 
-          # --- E. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO) & strip legacy/debug ---
+          # --- F. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO) & strip legacy/debug ---
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
