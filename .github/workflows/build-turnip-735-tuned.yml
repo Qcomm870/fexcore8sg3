@@ -1,0 +1,459 @@
+name: Build Turnip A735 Fine-Tuned
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: 'Mesa branch, tag, or commit'
+        required: true
+        default: 'main'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-turnip-a735-tuned-${{ github.event.inputs.mesa_ref }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-turnip-a735-tuned-${{ github.event.inputs.mesa_ref }}-
+            ccache-turnip-a735-tuned-
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            meson ninja-build pkg-config python3-mako python3-jinja2 \
+            python3-yaml bison flex glslang-tools patchelf zip unzip \
+            curl wget git ccache
+
+      - name: Clone repos & apply experimental v10 A735 patches (prefer_gmem, bilinear mipmap, AF=0, LOD +1.50, UBO 256B, CS 128KB)
+        run: |
+          git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
+          git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
+          git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
+            https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
+
+          # 1. Extract patches from ALL Vauzi-17/710 branches
+          mkdir -p "$PWD/vauzi-patches"
+          (
+            cd "$PWD/vauzi-710"
+            for br in $(git for-each-ref --format='%(refname:short)' refs/remotes/origin/ | grep -v 'HEAD$'); do
+              git archive "$br" -- patches 2>/dev/null | tar -x -C "$OLDPWD/vauzi-patches" --strip-components=1 || true
+            done
+          )
+
+          declare -A VMAP
+          while IFS= read -r fpath; do
+            VMAP["$(basename "$fpath")"]="$fpath"
+          done < <(find "$PWD/vauzi-patches" "$PWD/vauzi-710" -type f \( -name "*.py" -o -name "*.patch" \))
+
+          (
+            cd wn-drivers/mesa_ref
+            for script in \
+              30-tu-z-mutable.py \
+              31-tu-z-lrz-rescue.py \
+              32-tu-z-texfast.py \
+              60-tu-sysmem-wfi-relax.py \
+              61-tu-lrz-fs-sideeffects-no-invalidate.py \
+              62-tu-draw-state-skip-identical.py \
+              63-ir3-sched-prefer-lower-live.py \
+              65-tu-z-shader-cache.py \
+              70-tu-skip-rast-order-barriers.py \
+              71-tu-lrz-no-sticky-stencil-disable.py \
+              72-tu-rast-order-prim-mode.py \
+              73-tu-vb-dedup.py \
+              74-tu-cached-coherent-staging.py \
+              75-tu-sample-shading-gate.py
+            do
+              if [ -n "${VMAP[$script]:-}" ]; then
+                if python3 "${VMAP[$script]}"; then
+                  echo "[APPLIED] $script"
+                else
+                  echo "[SKIPPED] $script (context changed or already upstream)"
+                fi
+              else
+                echo "[NOT FOUND] $script"
+              fi
+            done
+
+            for patch_name in \
+              01-u_gralloc-always-use-ubwc-detection.patch \
+              7c14092ffb50622f78f9c466d92f2a6c0fce71a7.patch \
+              ec5a9a6d86133c45d3e42bd3583ba3ad9572c3a2.patch
+            do
+              if [ -n "${VMAP[$patch_name]:-}" ]; then
+                if git apply --check "${VMAP[$patch_name]}" 2>/dev/null; then
+                  git apply "${VMAP[$patch_name]}"
+                  echo "[APPLIED] $patch_name"
+                else
+                  echo "[SKIPPED] $patch_name (context changed or already upstream)"
+                fi
+              else
+                echo "[NOT FOUND] $patch_name"
+              fi
+            done
+          )
+
+          # 2. Apply experimental v10 A735 touchpoints + diagnostic dumps
+          python3 - << 'EOF'
+          import os
+          import re
+
+          # --- A. Ensure FD735 recognizes 0x07030501 in freedreno_devices.py ---
+          fd_dev = "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"
+          with open(fd_dev, "r", encoding="utf-8") as f:
+              dtxt = f.read()
+
+          if "0x07030501" not in dtxt:
+              m = re.search(r'(GPUId\([^)]*name="FD735"[^)]*\),)', dtxt)
+              if m:
+                  inject = (
+                      m.group(1)
+                      + '\n    GPUId(chip_id=0x07030501, name="FD735"),'
+                      + '\n    GPUId(chip_id=0xffff07030501, name="FD735"),'
+                  )
+                  dtxt = dtxt.replace(m.group(1), inject, 1)
+                  with open(fd_dev, "w", encoding="utf-8") as f:
+                      f.write(dtxt)
+                  print("[APPLIED] Added 0x07030501 / 0xffff07030501 GPUId entries for FD735.")
+              else:
+                  print("[WARNING] FD735 block not found in freedreno_devices.py!")
+          else:
+              print("[OK] 0x07030501 already present in freedreno_devices.py.")
+
+          # Diagnostic dump: FD735 / FD732 / FD740 device props for next-step comparison
+          print("=== freedreno_devices.py FD732/FD735/FD740 ===")
+          dlines = dtxt.splitlines()
+          for idx, line in enumerate(dlines, 1):
+              if any(tag in line for tag in ("FD732", "FD735", "FD740", "a7xx_735", "a7xx_740", "a7xx_732")):
+                  start = max(0, idx - 2)
+                  end = min(len(dlines), idx + 35)
+                  for j in range(start, end):
+                      print(f"{j+1}: {dlines[j]}")
+                  print("---")
+
+          # --- B. Skip unused A6XX load_state CS space reservation on A7XX+ (tu_pipeline.cc) ---
+          pipe_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_pipeline.cc"
+          if os.path.isfile(pipe_cc):
+              with open(pipe_cc, "r", encoding="utf-8") as f:
+                  ptxt = f.read()
+              m_fn = re.search(r'tu_pipeline_allocate_cs\([^)]*struct tu_device \*(\w+)', ptxt)
+              dev_var = m_fn.group(1) if m_fn else None
+              m_ls = re.search(
+                  r'(^[ \t]*)(\w+\s*\+=\s*tu6_load_state_size\([^;]*\);)',
+                  ptxt,
+                  flags=re.MULTILINE,
+              )
+              if dev_var and m_ls and "info->chip < 7" not in ptxt[max(0, m_ls.start() - 120):m_ls.start()]:
+                  indent, stmt = m_ls.group(1), m_ls.group(2)
+                  patched_stmt = f"{indent}if ({dev_var}->physical_device->info->chip < 7)\n{indent}   {stmt}"
+                  ptxt = ptxt[:m_ls.start()] + patched_stmt + ptxt[m_ls.end():]
+                  with open(pipe_cc, "w", encoding="utf-8") as f:
+                      f.write(ptxt)
+                  print(f"[APPLIED] Guarded tu6_load_state_size CS reservation to A6XX only in tu_pipeline.cc (dev={dev_var}).")
+
+          # --- C. Experimental: Disable robust_modes & robustness shader key splitting (tu_shader.cc) ---
+          shader_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_shader.cc"
+          if os.path.isfile(shader_cc):
+              with open(shader_cc, "r", encoding="utf-8") as f:
+                  stxt = f.read()
+              rob_pat = re.compile(
+                  r'(^[ \t]*)\.robust_modes\s*=\s*static_cast<nir_variable_mode>\(\s*\n'
+                  r'[ \t]*\(key->robust_storage_access2\s*\?\s*nir_var_mem_ssbo\s*:\s*0\)\s*\|\s*\n'
+                  r'[ \t]*\(key->robust_uniform_access2\s*\?\s*nir_var_mem_ubo\s*:\s*0\)\),',
+                  flags=re.MULTILINE,
+              )
+              stxt, n_rob = rob_pat.subn(r'\1.robust_modes = static_cast<nir_variable_mode>(0),', stxt)
+              key_pat = re.compile(
+                  r'(^[ \t]*key->robust_storage_access2\s*=\s*)[^;]+;\s*\n'
+                  r'([ \t]*key->robust_uniform_access2\s*=\s*)[^;]+;',
+                  flags=re.MULTILINE,
+              )
+              stxt, n_key = key_pat.subn(r'\1false;\n\2false;', stxt)
+              if n_rob or n_key:
+                  with open(shader_cc, "w", encoding="utf-8") as f:
+                      f.write(stxt)
+                  print(f"[APPLIED] Disabled robust_modes (n={n_rob}) & robustness key split (n={n_key}) in tu_shader.cc.")
+
+          # --- D. Experimental Aggressive TMU Relief (tu_sampler.cc): Force Bilinear Mipmap + Disable AF ---
+          samp_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_sampler.cc"
+          if os.path.isfile(samp_cc):
+              with open(samp_cc, "r", encoding="utf-8") as f:
+                  smtxt = f.read()
+              smtxt_new, n_af = re.subn(
+                  r'unsigned\s+aniso\s*=\s*pCreateInfo->anisotropyEnable\s*\?[^;]+;',
+                  'unsigned aniso = 0;',
+                  smtxt,
+              )
+              smtxt_new, n_mip = re.subn(
+                  r'pCreateInfo->mipmapMode',
+                  'VK_SAMPLER_MIPMAP_MODE_NEAREST',
+                  smtxt_new,
+              )
+              if n_af or n_mip:
+                  with open(samp_cc, "w", encoding="utf-8") as f:
+                      f.write(smtxt_new)
+                  print(f"[APPLIED] Experimental TMU relief in tu_sampler.cc: aniso=0 (n={n_af}), mipmap=NEAREST (n={n_mip}).")
+              else:
+                  print("[SKIPPED] tu_sampler.cc anchors not matched.")
+
+          # --- E. Experimental: 128KB minimum grow BO size in tu_cs_init (cuts mid-frame KGSL allocs) ---
+          cs_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cs.cc"
+          if os.path.isfile(cs_cc):
+              with open(cs_cc, "r", encoding="utf-8") as f:
+                  ctxt = f.read()
+              ctxt_new, n_cs = re.subn(
+                  r'(^[ \t]*)cs->next_bo_size\s*=\s*initial_size;',
+                  r'\1cs->next_bo_size = (mode == TU_CS_MODE_GROW && initial_size < 131072) ? 131072 : initial_size;',
+                  ctxt,
+                  count=1,
+                  flags=re.MULTILINE,
+              )
+              if n_cs:
+                  with open(cs_cc, "w", encoding="utf-8") as f:
+                      f.write(ctxt_new)
+                  print("[APPLIED] Raised minimum TU_CS_MODE_GROW BO size to 128KB in tu_cs.cc.")
+
+          # --- F. Experimental UBO range coalescing in ir3_nir_analyze_ubo_ranges.c (gap <= 256B) ---
+          ubo_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c"
+          if os.path.isfile(ubo_c):
+              with open(ubo_c, "r", encoding="utf-8") as f:
+                  utxt = f.read()
+
+              ubo_pattern = re.compile(
+                  r'(^[ \t]*)if\s*\(r\.start\s*>\s*plan_r->end\s*\|\|\s*r\.end\s*<\s*plan_r->start\)\s*\n'
+                  r'[ \t]*continue;\s*\n'
+                  r'(?:[ \t]*r\.start\s*=\s*MIN2\(r\.start,\s*plan_r->start\);\s*\n)?'
+                  r'[ \t]*r\.end\s*=\s*MAX2\(r\.end,\s*plan_r->end\);\s*\n'
+                  r'[ \t]*uint32_t\s+added\s*=\s*\(plan_r->start\s*-\s*r\.start\)\s*\+\s*\(r\.end\s*-\s*plan_r->end\);',
+                  flags=re.MULTILINE,
+              )
+              m_ubo = ubo_pattern.search(utxt)
+              if m_ubo:
+                  ind = m_ubo.group(1)
+                  replacement = (
+                      f"{ind}uint32_t gap = 0;\n"
+                      f"{ind}if (r.start > plan_r->end)\n"
+                      f"{ind}   gap = r.start - plan_r->end;\n"
+                      f"{ind}else if (r.end < plan_r->start)\n"
+                      f"{ind}   gap = plan_r->start - r.end;\n"
+                      f"{ind}if (gap > 256)\n"
+                      f"{ind}   continue;\n"
+                      f"{ind}r.start = MIN2(r.start, plan_r->start);\n"
+                      f"{ind}r.end = MAX2(r.end, plan_r->end);\n"
+                      f"{ind}uint32_t added = (r.end - r.start) - (plan_r->end - plan_r->start);"
+                  )
+                  utxt = utxt[:m_ubo.start()] + replacement + utxt[m_ubo.end():]
+                  with open(ubo_c, "w", encoding="utf-8") as f:
+                      f.write(utxt)
+                  print("[APPLIED] Experimental UBO range coalescing (max_coalesce_gap=256B) in ir3_nir_analyze_ubo_ranges.c.")
+
+          # --- G. Aggressive GMEM preference (30% bias) & lower small-RP threshold (< 2) in tu_autotune.cc ---
+          auto_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_autotune.cc"
+          if os.path.isfile(auto_cc):
+              with open(auto_cc, "r", encoding="utf-8") as f:
+                  atxt = f.read()
+              atxt_new, n1 = re.subn(
+                  r'gmem_bandwidth\s*=\s*\(gmem_bandwidth\s*\*\s*11\s*\+\s*total_draw_call_bandwidth\)\s*/\s*10;',
+                  'gmem_bandwidth = (gmem_bandwidth * 7 + total_draw_call_bandwidth) / 10;',
+                  atxt,
+              )
+              atxt_new, n2 = re.subn(
+                  r'(!config\.test\(mod_flag::TUNE_SMALL\)\s*&&\s*rp_state->drawcall_count\s*<\s*)5\b',
+                  r'\g<1>2',
+                  atxt_new,
+              )
+              if n1 or n2:
+                  with open(auto_cc, "w", encoding="utf-8") as f:
+                      f.write(atxt_new)
+                  print(f"[APPLIED] tu_autotune.cc aggressive GMEM bias (bw={n1}, small_rp={n2}).")
+
+          # --- H. Diagnostic dump: tu_util.cc debug options & ir3_compiler.c key options ---
+          util_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_util.cc"
+          if os.path.isfile(util_cc):
+              print("=== tu_util.cc tu_debug_options ===")
+              with open(util_cc, "r", encoding="utf-8") as f:
+                  ulines = f.readlines()
+              in_dbg = False
+              for idx, line in enumerate(ulines, 1):
+                  if "tu_debug_options" in line:
+                      in_dbg = True
+                  if in_dbg:
+                      print(f"{idx}: {line.rstrip()}")
+                      if "};" in line:
+                          break
+
+          # --- I. Verify upstream MR 44838 (KGSL zero-timeout timeline poll fix) ---
+          kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
+          if os.path.isfile(kgsl_cc):
+              with open(kgsl_cc, "r", encoding="utf-8") as f:
+                  kgsl_txt = f.read()
+              if "kgsl_poll_timestamp" in kgsl_txt:
+                  print("[OK] Upstream MR 44838 (kgsl_poll_timestamp) is present.")
+
+          # --- J. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
+          wn_sh = "wn-drivers/build_wn_turnip.sh"
+          with open(wn_sh, "r", encoding="utf-8") as f:
+              txt = f.read()
+
+          clean_extra = (
+              'export EXTRA_SCRIPT="'
+              'patches/fix_gralloc_flushall.py:'
+              'patches/add_aimapper_gralloc.py:'
+              'patches/add_ubwc_swapchain_usage.py"'
+          )
+          txt_new, n = re.subn(r'export EXTRA_SCRIPT="[^"]*"', clean_extra, txt)
+          if n:
+              with open(wn_sh, "w", encoding="utf-8") as f:
+                  f.write(txt_new)
+              print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
+
+          # --- K. Experimental: Switch default autotune to prefer_gmem (avoids sysmem DDR saturation & RP profiling) + LOD +1.50 ---
+          tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
+          target_cc = None
+          for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
+              p = os.path.join(tu_dir, cand)
+              if os.path.isfile(p):
+                  target_cc = p
+                  break
+          if not target_cc:
+              raise FileNotFoundError(f"No target Turnip .cc file found in {tu_dir}")
+
+          with open(target_cc, "r", encoding="utf-8") as f:
+              ktxt = f.read()
+          if "a735_bake_default_env" not in ktxt:
+              ktxt += """
+          #include <stdlib.h>
+          __attribute__((constructor))
+          static void a735_bake_default_env(void) {
+              setenv("TU_DEBUG", "noconform", 0);
+              setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 0);
+              setenv("TU_Z_LODBIAS", "150", 0);
+          }
+          """
+              with open(target_cc, "w", encoding="utf-8") as f:
+                  f.write(ktxt)
+              print(f"[APPLIED] Baked prefer_gmem + TU_Z_LODBIAS=150 defaults into {target_cc}.")
+
+          # --- L. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector) ---
+          bt_sh = "wn-drivers/build_turnip.sh"
+          with open(bt_sh, "r", encoding="utf-8") as f:
+              btxt = f.read()
+
+          arch_flags = [
+              "-march=armv8.2-a+dotprod+fp16",
+              "-mtune=cortex-a720",
+              "-O3",
+              "-flto=thin",
+              "-fno-plt",
+              "-fno-semantic-interposition",
+              "-fno-stack-protector",
+              "-fomit-frame-pointer",
+              "-fno-math-errno",
+              "-ffp-contract=fast",
+              "-falign-functions=32",
+              "-ffunction-sections",
+              "-fdata-sections",
+          ]
+          quoted_flags = ", ".join(f"'{fl}'" for fl in arch_flags)
+
+          for pattern in (
+              r"(?<!-D)(\bc_args\s*=\s*\[)",
+              r"(?<!-D)(\bcpp_args\s*=\s*\[)",
+              r"(-Dc_args=\[)",
+              r"(-Dcpp_args=\[)",
+          ):
+              btxt = re.sub(pattern, r"\1" + quoted_flags + ", ", btxt)
+
+          link_list = [
+              "-flto=thin",
+              "-fuse-ld=lld",
+              "-Wl,--lto-O3",
+              "-Wl,-O2",
+              "-Wl,--gc-sections",
+              "-Wl,--icf=safe",
+          ]
+          link_flags = ", ".join(f"'{fl}'" for fl in link_list)
+          for lpattern in (
+              r"(?<!-D)(\bc_link_args\s*=\s*\[)",
+              r"(?<!-D)(\bcpp_link_args\s*=\s*\[)",
+          ):
+              btxt = re.sub(lpattern, r"\1" + link_flags + ", ", btxt)
+
+          extra_meson = [
+              "-Doptimization=3",
+              "-Db_ndebug=true",
+              "-Dstrip=true",
+              "-Dcpp_rtti=false",
+              "-Dxmlconfig=disabled",
+              "-Dvulkan-layers=",
+              "-Dgallium-drivers=",
+              "-Dllvm=disabled",
+              "-Dopengl=false",
+              "-Dgbm=disabled",
+              "-Degl=disabled",
+              "-Dglx=disabled",
+              "-Dperfetto=false",
+              "-Dvalgrind=disabled",
+              "-Dandroid-libbacktrace=disabled",
+              "-Dbuild-tests=false",
+          ]
+          if "c_args" not in btxt:
+              flags_str = " ".join(arch_flags)
+              extra_meson.append(f"-Dc_args='{flags_str}'")
+          if "cpp_args" not in btxt:
+              flags_str = " ".join(arch_flags)
+              extra_meson.append(f"-Dcpp_args='{flags_str}'")
+          if "c_link_args" not in btxt:
+              lflags_str = " ".join(link_list)
+              extra_meson.append(f"-Dc_link_args='{lflags_str}'")
+          if "cpp_link_args" not in btxt:
+              lflags_str = " ".join(link_list)
+              extra_meson.append(f"-Dcpp_link_args='{lflags_str}'")
+
+          filtered_meson = [opt for opt in extra_meson if opt.split("=")[0] not in btxt]
+          if filtered_meson:
+              btxt = btxt.replace(
+                  "-Dbuildtype=release",
+                  "-Dbuildtype=release " + " ".join(filtered_meson),
+              )
+
+          with open(bt_sh, "w", encoding="utf-8") as f:
+              f.write(btxt)
+
+          assert "-mtune=cortex-a720" in btxt, "Failed to inject CPU tuning flags into build_turnip.sh"
+          assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
+          print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector + align-functions=32.")
+          EOF
+
+      - name: Build & Collect Tuned A735 ZIP
+        run: |
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          cd wn-drivers
+          export MESA_LOCAL_SRC="$PWD/mesa_ref"
+          export BUILD_VARIANTS="b"
+          export BUILD_VERSION="A735-tuned"
+          bash build_wn_turnip.sh
+
+          cd ..
+          mkdir -p out
+          find . -maxdepth 4 -name "*.zip" -exec cp -v {} out/ \;
+          ls -lh out/
+          if [ -z "$(ls -A out/*.zip 2>/dev/null)" ]; then
+            echo "ERROR: No .zip file was produced!"
+            tail -n 80 wn-drivers/build_log_b.txt || true
+            exit 1
+          fi
+
+      - name: Upload Adrenotools A735 Tuned ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Turnip-A735-Tuned
+          path: out/*.zip
