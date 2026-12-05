@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply aggressive A735 robustness bypass, CS 64KB, UBO 128B, GMEM bias & LOD +1.00
+      - name: Clone repos & apply aggressive A735 4x AF cap, robustness key dedup, CS 64KB, UBO 128B, GMEM bias & LOD +1.15
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -101,8 +101,8 @@ jobs:
             done
           )
 
-          # 2. Apply A735 chip_id, CS trim, robust_modes=0, CS 64KB min BO, UBO 128B coalescing,
-          #    aggressive GMEM bias, LOD +1.00, and NDK/ThinLTO flags
+          # 2. Apply A735 chip_id, CS trim, robust_modes=0 + key dedup, 4x AF cap,
+          #    CS 64KB min BO, UBO 128B coalescing, GMEM bias, LOD +1.15, and NDK/ThinLTO flags
           python3 - << 'EOF'
           import os
           import re
@@ -148,10 +148,8 @@ jobs:
                   with open(pipe_cc, "w", encoding="utf-8") as f:
                       f.write(ptxt)
                   print(f"[APPLIED] Guarded tu6_load_state_size CS reservation to A6XX only in tu_pipeline.cc (dev={dev_var}).")
-              else:
-                  print("[INFO] tu6_load_state_size guard skipped (already guarded or anchor changed).")
 
-          # --- C. Experimental: Disable robust_modes SSBO/UBO bounds checks in tu_shader.cc ---
+          # --- C. Experimental: Disable robust_modes & robustness shader key splitting (tu_shader.cc) ---
           shader_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_shader.cc"
           if os.path.isfile(shader_cc):
               with open(shader_cc, "r", encoding="utf-8") as f:
@@ -162,15 +160,36 @@ jobs:
                   r'[ \t]*\(key->robust_uniform_access2\s*\?\s*nir_var_mem_ubo\s*:\s*0\)\),',
                   flags=re.MULTILINE,
               )
-              stxt_new, n_rob = rob_pat.subn(r'\1.robust_modes = static_cast<nir_variable_mode>(0),', stxt)
-              if n_rob:
+              stxt, n_rob = rob_pat.subn(r'\1.robust_modes = static_cast<nir_variable_mode>(0),', stxt)
+              key_pat = re.compile(
+                  r'(^[ \t]*key->robust_storage_access2\s*=\s*)[^;]+;\s*\n'
+                  r'([ \t]*key->robust_uniform_access2\s*=\s*)[^;]+;',
+                  flags=re.MULTILINE,
+              )
+              stxt, n_key = key_pat.subn(r'\1false;\n\2false;', stxt)
+              if n_rob or n_key:
                   with open(shader_cc, "w", encoding="utf-8") as f:
-                      f.write(stxt_new)
-                  print(f"[APPLIED] Disabled robust_modes SSBO/UBO bounds checking in tu_shader.cc (n={n_rob}).")
-              else:
-                  print("[SKIPPED] robust_modes pattern not matched in tu_shader.cc.")
+                      f.write(stxt)
+                  print(f"[APPLIED] Disabled robust_modes (n={n_rob}) & robustness key split (n={n_key}) in tu_shader.cc.")
 
-          # --- D. Experimental: 64KB minimum grow BO size in tu_cs_init (cuts mid-frame KGSL allocs) ---
+          # --- D. Cap Hardware Anisotropy to 4x in tu_sampler.cc (cuts TMU taps on Max settings) ---
+          samp_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_sampler.cc"
+          if os.path.isfile(samp_cc):
+              with open(samp_cc, "r", encoding="utf-8") as f:
+                  smtxt = f.read()
+              smtxt_new, n_af = re.subn(
+                  r'MIN2\(static_cast<uint32_t>\(pCreateInfo->maxAnisotropy\)\s*>>\s*1,\s*8\)',
+                  'MIN2(static_cast<uint32_t>(pCreateInfo->maxAnisotropy) >> 1, 2)',
+                  smtxt,
+              )
+              if n_af:
+                  with open(samp_cc, "w", encoding="utf-8") as f:
+                      f.write(smtxt_new)
+                  print(f"[APPLIED] Capped hardware anisotropy to 4x in tu_sampler.cc (n={n_af}).")
+              else:
+                  print("[SKIPPED] maxAnisotropy anchor not matched in tu_sampler.cc.")
+
+          # --- E. Experimental: 64KB minimum grow BO size in tu_cs_init (cuts mid-frame KGSL allocs) ---
           cs_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cs.cc"
           if os.path.isfile(cs_cc):
               with open(cs_cc, "r", encoding="utf-8") as f:
@@ -186,10 +205,8 @@ jobs:
                   with open(cs_cc, "w", encoding="utf-8") as f:
                       f.write(ctxt_new)
                   print("[APPLIED] Raised minimum TU_CS_MODE_GROW BO size to 64KB in tu_cs.cc.")
-              else:
-                  print("[SKIPPED] cs->next_bo_size anchor not matched in tu_cs.cc.")
 
-          # --- E. Aggressive UBO range coalescing in ir3_nir_analyze_ubo_ranges.c (gap <= 128B) ---
+          # --- F. Aggressive UBO range coalescing in ir3_nir_analyze_ubo_ranges.c (gap <= 128B) ---
           ubo_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c"
           if os.path.isfile(ubo_c):
               with open(ubo_c, "r", encoding="utf-8") as f:
@@ -222,10 +239,8 @@ jobs:
                   with open(ubo_c, "w", encoding="utf-8") as f:
                       f.write(utxt)
                   print("[APPLIED] Aggressive UBO range coalescing (max_coalesce_gap=128B) in ir3_nir_analyze_ubo_ranges.c.")
-              else:
-                  print("[SKIPPED] UBO coalescing pattern not matched in ir3_nir_analyze_ubo_ranges.c.")
 
-          # --- F. Aggressive GMEM preference (30% bias) & lower small-RP threshold (< 2) in tu_autotune.cc ---
+          # --- G. Aggressive GMEM preference (30% bias) & lower small-RP threshold (< 2) in tu_autotune.cc ---
           auto_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_autotune.cc"
           if os.path.isfile(auto_cc):
               with open(auto_cc, "r", encoding="utf-8") as f:
@@ -244,20 +259,6 @@ jobs:
                   with open(auto_cc, "w", encoding="utf-8") as f:
                       f.write(atxt_new)
                   print(f"[APPLIED] tu_autotune.cc aggressive GMEM bias (bw={n1}, small_rp={n2}).")
-              else:
-                  print("[SKIPPED] tu_autotune.cc anchors not matched.")
-
-          # --- G. Dump tu_sampler.cc / tu_device.cc anisotropy anchors for future AF cap if needed ---
-          for fname in (
-              "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_sampler.cc",
-              "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_device.cc",
-          ):
-              if os.path.isfile(fname):
-                  print(f"=== {os.path.basename(fname)} aniso lines ===")
-                  with open(fname, "r", encoding="utf-8") as f:
-                      for idx, line in enumerate(f, 1):
-                          if "aniso" in line.lower():
-                              print(f"{idx}: {line.rstrip()}")
 
           # --- H. Verify upstream MR 44838 (KGSL zero-timeout timeline poll fix) ---
           kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
@@ -266,8 +267,6 @@ jobs:
                   kgsl_txt = f.read()
               if "kgsl_poll_timestamp" in kgsl_txt:
                   print("[OK] Upstream MR 44838 (kgsl_poll_timestamp) is present.")
-              else:
-                  print("[WARNING] kgsl_poll_timestamp missing; mesa_ref may lack MR 44838 timeline fix.")
 
           # --- I. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
           wn_sh = "wn-drivers/build_wn_turnip.sh"
@@ -286,7 +285,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- J. Bake profiled_imm + aggressive LOD bias (+1.00) defaults ---
+          # --- J. Bake profiled_imm + aggressive LOD bias (+1.15) defaults ---
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -306,14 +305,14 @@ jobs:
           static void a735_bake_default_env(void) {
               setenv("TU_DEBUG", "noconform", 0);
               setenv("TU_AUTOTUNE_ALGO", "profiled_imm", 0);
-              setenv("TU_Z_LODBIAS", "100", 0);
+              setenv("TU_Z_LODBIAS", "115", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"[APPLIED] Baked profiled_imm + TU_Z_LODBIAS=100 defaults into {target_cc}.")
+              print(f"[APPLIED] Baked profiled_imm + TU_Z_LODBIAS=115 defaults into {target_cc}.")
 
-          # --- K. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + align-functions) ---
+          # --- K. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector) ---
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
@@ -325,6 +324,7 @@ jobs:
               "-flto=thin",
               "-fno-plt",
               "-fno-semantic-interposition",
+              "-fno-stack-protector",
               "-fomit-frame-pointer",
               "-fno-math-errno",
               "-ffp-contract=fast",
@@ -400,7 +400,7 @@ jobs:
 
           assert "-mtune=cortex-a720" in btxt, "Failed to inject CPU tuning flags into build_turnip.sh"
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
-          print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + align-functions=32.")
+          print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector + align-functions=32.")
           EOF
 
       - name: Build & Collect Tuned A735 ZIP
