@@ -66,6 +66,7 @@ jobs:
               63-ir3-sched-prefer-lower-live.py \
               71-tu-lrz-no-sticky-stencil-disable.py \
               73-tu-vb-dedup.py \
+              74-tu-cached-coherent-staging.py \
               75-tu-sample-shading-gate.py
             do
               if [ -n "${VMAP[$script]:-}" ]; then
