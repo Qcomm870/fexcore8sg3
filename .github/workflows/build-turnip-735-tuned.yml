@@ -38,6 +38,7 @@ jobs:
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
           git clone --depth 1 https://github.com/Droid-Deck/Drivers.git dd-drivers
+          git -C dd-drivers fetch --depth 1 origin pull/29/head:pr-29 2>/dev/null || true
           git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
@@ -99,8 +100,13 @@ jobs:
               fi
             done
 
-            # 1b. Apply Droid-Deck/Drivers Android-safe memory, CS BO & pipeline patches
+            # 1b. Apply Droid-Deck/Drivers patches (main + PR #29 A7XX+ CS/suballoc trim)
             DD_DIR="$OLDPWD/dd-drivers/patches"
+            if git -C "$OLDPWD/dd-drivers" rev-parse --verify pr-29 >/dev/null 2>&1; then
+              mkdir -p "$OLDPWD/dd-pr29"
+              git -C "$OLDPWD/dd-drivers" archive pr-29 -- patches 2>/dev/null | tar -x -C "$OLDPWD/dd-pr29" --strip-components=1 || true
+            fi
+
             for dd_py in \
               "$DD_DIR/scripts/tu_serialized_retained_nir.py" \
               "$DD_DIR/scripts/process_heap_usage.py"
@@ -116,10 +122,9 @@ jobs:
 
             shopt -s nullglob
             for dd_patch in \
-              "$DD_DIR/tu/0001"*.patch \
-              "$DD_DIR/tu/0002"*.patch \
-              "$DD_DIR/tu/0003"*.patch \
-              "$DD_DIR/nir/0001"*.patch
+              "$DD_DIR/tu/000"*.patch \
+              "$DD_DIR/nir/0001"*.patch \
+              "$DD_DIR/linux/0006-ir3-shuffle-broadcast.patch"
             do
               if git apply --check "$dd_patch" 2>/dev/null; then
                 git apply "$dd_patch"
@@ -128,6 +133,33 @@ jobs:
                 echo "[SKIPPED] dd/$(basename "$dd_patch") (context changed or already upstream)"
               fi
             done
+
+            # Apply any new A7XX+ load_state / pipeline suballoc patch/script from PR #29
+            if [ -d "$OLDPWD/dd-pr29" ]; then
+              while IFS= read -r pr_file; do
+                bname="$(basename "$pr_file")"
+                if [ -f "$DD_DIR/tu/$bname" ] || [ -f "$DD_DIR/scripts/$bname" ]; then
+                  continue
+                fi
+                case "$pr_file" in
+                  *.py)
+                    if python3 "$pr_file"; then
+                      echo "[APPLIED] dd-pr29/$bname"
+                    else
+                      echo "[SKIPPED] dd-pr29/$bname"
+                    fi
+                    ;;
+                  *.patch)
+                    if git apply --check "$pr_file" 2>/dev/null; then
+                      git apply "$pr_file"
+                      echo "[APPLIED] dd-pr29/$bname"
+                    else
+                      echo "[SKIPPED] dd-pr29/$bname"
+                    fi
+                    ;;
+                esac
+              done < <(find "$OLDPWD/dd-pr29" -type f \( -name "*load_state*" -o -name "*suballoc*" -o -name "*a7xx*" -o -name "000[4-9]*.patch" \) | sort)
+            fi
             shopt -u nullglob
           )
 
