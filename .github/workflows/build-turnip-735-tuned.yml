@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply A735 profiled_imm, rast-order, shader, memory, UBWC & LRZ optimizations
+      - name: Clone repos & apply A735 pipeline CS trim, profiled_imm, rast-order, shader, memory & LRZ optimizations
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -54,10 +54,6 @@ jobs:
             VMAP["$(basename "$fpath")"]="$fpath"
           done < <(find "$PWD/vauzi-patches" "$PWD/vauzi-710" -type f \( -name "*.py" -o -name "*.patch" \))
 
-          # NOTE:
-          # - 36-tu-z-sysmem-only.py removed: let profiled_imm autotuner decide GMEM vs sysmem per-RP.
-          # - 09-tu-ir3-subgroup-half-warp.patch removed: keep native wave64 on Adreno 735.
-          # - Added 70-tu-skip-rast-order-barriers.py & 72-tu-rast-order-prim-mode.py to cut pipeline stalls.
           (
             cd wn-drivers/mesa_ref
             for script in \
@@ -105,10 +101,9 @@ jobs:
             done
           )
 
-          # 2. Verify FD735 chip_id (0x07030501), check MR 44838 KGSL timeline fix,
-          #    isolate EXTRA_SCRIPT, bake profiled_imm autotune defaults,
-          #    dump FD735/autotune/UBO-range snippets for next-step tuning,
-          #    and apply ARMv8.2-A/Cortex-A720 + ThinLTO + ICF flags
+          # 2. Apply A735 chip_id, skip unused A6XX load_state CS reservation on A7XX+,
+          #    verify MR 44838, isolate EXTRA_SCRIPT, bake profiled_imm,
+          #    dump UBO range context for next-step ir3 tuning, and inject NDK/ThinLTO flags
           python3 - << 'EOF'
           import os
           import re
@@ -135,11 +130,42 @@ jobs:
           else:
               print("[OK] 0x07030501 already present in freedreno_devices.py.")
 
-          print("=== FD735 freedreno_devices.py snippet ===")
-          for m_blk in re.finditer(r'(a7xx_735\s*=\s*A7XXProps\([\s\S]*?\)|GPUId\([^)]*FD735[\s\S]*?\)\))', dtxt):
-              print(m_blk.group(1)[:1200])
+          # --- B. Skip unused A6XX load_state CS space reservation on A7XX+ (tu_pipeline.cc) ---
+          pipe_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_pipeline.cc"
+          if os.path.isfile(pipe_cc):
+              with open(pipe_cc, "r", encoding="utf-8") as f:
+                  ptxt = f.read()
+              m_fn = re.search(r'tu_pipeline_allocate_cs\([^)]*struct tu_device \*(\w+)', ptxt)
+              dev_var = m_fn.group(1) if m_fn else None
+              m_ls = re.search(
+                  r'(^[ \t]*)(\w+\s*\+=\s*tu6_load_state_size\([^;]*\);)',
+                  ptxt,
+                  flags=re.MULTILINE,
+              )
+              if dev_var and m_ls and "info->chip < 7" not in ptxt[max(0, m_ls.start() - 120):m_ls.start()]:
+                  indent, stmt = m_ls.group(1), m_ls.group(2)
+                  patched_stmt = f"{indent}if ({dev_var}->physical_device->info->chip < 7)\n{indent}   {stmt}"
+                  ptxt = ptxt[:m_ls.start()] + patched_stmt + ptxt[m_ls.end():]
+                  with open(pipe_cc, "w", encoding="utf-8") as f:
+                      f.write(ptxt)
+                  print(f"[APPLIED] Guarded tu6_load_state_size CS reservation to A6XX only in tu_pipeline.cc (dev={dev_var}).")
+              else:
+                  print("[INFO] tu6_load_state_size guard skipped (already guarded or anchor changed).")
+                  for idx, line in enumerate(ptxt.splitlines(), 1):
+                      if "tu6_load_state_size" in line or "tu_pipeline_allocate_cs" in line:
+                          print(f"tu_pipeline.cc:{idx}: {line}")
 
-          # --- B. Verify upstream MR 44838 (KGSL zero-timeout timeline poll fix) ---
+          # --- C. Dump ir3_nir_analyze_ubo_ranges.c merge_neighbors snippet for next-step UBO tuning ---
+          ubo_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c"
+          if os.path.isfile(ubo_c):
+              with open(ubo_c, "r", encoding="utf-8") as f:
+                  ulines = f.readlines()
+              print("=== ir3_nir_analyze_ubo_ranges.c key lines ===")
+              for idx, line in enumerate(ulines, 1):
+                  if any(k in line for k in ("merge_neighbors", "max_upload", "r.start >", "plan_r->end")):
+                      print(f"{idx}: {line.rstrip()}")
+
+          # --- D. Verify upstream MR 44838 (KGSL zero-timeout timeline poll fix) ---
           kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
           if os.path.isfile(kgsl_cc):
               with open(kgsl_cc, "r", encoding="utf-8") as f:
@@ -149,7 +175,7 @@ jobs:
               else:
                   print("[WARNING] kgsl_poll_timestamp missing; mesa_ref may lack MR 44838 timeline fix.")
 
-          # --- C. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
+          # --- E. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
           wn_sh = "wn-drivers/build_wn_turnip.sh"
           with open(wn_sh, "r", encoding="utf-8") as f:
               txt = f.read()
@@ -166,7 +192,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- D. Bake profiled_imm autotune defaults (avoids random-sampling FPS jitter) ---
+          # --- F. Bake profiled_imm autotune defaults (avoids random-sampling FPS jitter) ---
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -192,17 +218,7 @@ jobs:
                   f.write(ktxt)
               print(f"[APPLIED] Baked profiled_imm autotune defaults into {target_cc}.")
 
-          # Dump tu_autotune.cc decision lines for diagnostics
-          at_cc = os.path.join(tu_dir, "tu_autotune.cc")
-          if os.path.isfile(at_cc):
-              with open(at_cc, "r", encoding="utf-8") as f:
-                  at_lines = f.readlines()
-              print("=== tu_autotune.cc key lines ===")
-              for idx, line in enumerate(at_lines, 1):
-                  if any(k in line for k in ("drawcall", "tune_small", "big_gmem", "fallback_use_bypass", "11", "result_bandwidth")):
-                      print(f"{idx}: {line.rstrip()}")
-
-          # --- E. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF) & strip legacy/debug ---
+          # --- G. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF) & strip legacy/debug ---
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
