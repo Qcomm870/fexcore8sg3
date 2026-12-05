@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply A735 stream, shader, memory, UBWC & LRZ optimizations
+      - name: Clone repos & apply A735 GMEM/Autotune, shader, memory, UBWC & LRZ optimizations
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -54,13 +54,14 @@ jobs:
             VMAP["$(basename "$fpath")"]="$fpath"
           done < <(find "$PWD/vauzi-patches" "$PWD/vauzi-710" -type f \( -name "*.py" -o -name "*.patch" \))
 
+          # NOTE: 36-tu-z-sysmem-only.py intentionally removed so heavy 3D passes
+          # (deferred lighting/blending/depth) use on-chip GMEM instead of saturating DDR.
           (
             cd wn-drivers/mesa_ref
             for script in \
               30-tu-z-mutable.py \
               31-tu-z-lrz-rescue.py \
               32-tu-z-texfast.py \
-              36-tu-z-sysmem-only.py \
               60-tu-sysmem-wfi-relax.py \
               61-tu-lrz-fs-sideeffects-no-invalidate.py \
               62-tu-draw-state-skip-identical.py \
@@ -84,7 +85,6 @@ jobs:
 
             for patch_name in \
               01-u_gralloc-always-use-ubwc-detection.patch \
-              02-tu-lrz-reuse-dont-care-in-sysmem.patch \
               09-tu-ir3-subgroup-half-warp.patch \
               7c14092ffb50622f78f9c466d92f2a6c0fce71a7.patch \
               ec5a9a6d86133c45d3e42bd3583ba3ad9572c3a2.patch
@@ -103,8 +103,8 @@ jobs:
           )
 
           # 2. Verify FD735 chip_id (0x07030501), check MR 44838 KGSL timeline fix,
-          #    strip A6XX/A8XX dispatch in TU_CALLX if matched, isolate EXTRA_SCRIPT,
-          #    bake defaults, and apply ARMv8.2-A/Cortex-A720 + ThinLTO flags
+          #    isolate EXTRA_SCRIPT, bake GMEM-friendly autotune defaults,
+          #    and apply ARMv8.2-A/Cortex-A720 + ThinLTO flags
           python3 - << 'EOF'
           import os
           import re
@@ -141,33 +141,7 @@ jobs:
               else:
                   print("[WARNING] kgsl_poll_timestamp missing; mesa_ref may lack MR 44838 timeline fix.")
 
-          # --- C. Safe A7XX-only dead-code hint in TU_CALLX (tu_common.h) ---
-          tu_common_h = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_common.h"
-          if os.path.isfile(tu_common_h):
-              with open(tu_common_h, "r", encoding="utf-8") as f:
-                  ch_txt = f.read()
-              # Match standard TU_CALLX macro with A6XX/A7XX/A8XX branches
-              callx_pat = re.compile(
-                  r'(#define\s+TU_CALLX\([^)]+\)\s*\\\n'
-                  r'\s*switch\s*\([^\n]+\)\s*\{\s*\\\n)'
-                  r'\s*case\s+A6XX:[^\n]*\\\n'
-                  r'(\s*case\s+A7XX:[^\n]*\\\n)'
-                  r'\s*case\s+A8XX:[^\n]*\\\n',
-                  re.MULTILINE
-              )
-              new_ch, cnt = callx_pat.subn(
-                  r'\1   case A6XX: __builtin_unreachable(); \\\n\2   case A8XX: __builtin_unreachable(); \\\n',
-                  ch_txt,
-                  count=1,
-              )
-              if cnt:
-                  with open(tu_common_h, "w", encoding="utf-8") as f:
-                      f.write(new_ch)
-                  print("[APPLIED] Pruned A6XX/A8XX instantiations in TU_CALLX (tu_common.h).")
-              else:
-                  print("[SKIPPED] TU_CALLX pattern did not match in tu_common.h (safe fallback).")
-
-          # --- D. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
+          # --- C. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
           wn_sh = "wn-drivers/build_wn_turnip.sh"
           with open(wn_sh, "r", encoding="utf-8") as f:
               txt = f.read()
@@ -184,7 +158,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- E. Bake sysmem / autotune fallback env without GPU clock forcing ---
+          # --- D. Bake GMEM-enabled autotune defaults (big_gmem,tune_small) ---
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -202,16 +176,16 @@ jobs:
           #include <stdlib.h>
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
-              setenv("TU_DEBUG", "noconform,sysmem", 0);
-              setenv("TU_AUTOTUNE_ALGO", "prefer_sysmem", 0);
-              setenv("TU_AUTOTUNE_FLAGS", "tune_small", 0);
+              setenv("TU_DEBUG", "noconform", 0);
+              setenv("TU_AUTOTUNE_ALGO", "bandwidth", 0);
+              setenv("TU_AUTOTUNE_FLAGS", "big_gmem,tune_small", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"[APPLIED] Baked default sysmem/autotune env into {target_cc}.")
+              print(f"[APPLIED] Baked GMEM-enabled autotune defaults into {target_cc}.")
 
-          # --- F. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO) & strip legacy/debug ---
+          # --- E. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO) & strip legacy/debug ---
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
