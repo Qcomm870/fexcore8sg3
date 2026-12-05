@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply A735 pipeline CS trim, profiled_imm, rast-order, shader, memory & LRZ optimizations
+      - name: Clone repos & apply aggressive A735 UBO coalescing, GMEM bias, LOD bias, CS & shader optimizations
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -101,9 +101,8 @@ jobs:
             done
           )
 
-          # 2. Apply A735 chip_id, skip unused A6XX load_state CS reservation on A7XX+,
-          #    verify MR 44838, isolate EXTRA_SCRIPT, bake profiled_imm,
-          #    dump UBO range context for next-step ir3 tuning, and inject NDK/ThinLTO flags
+          # 2. Apply A735 chip_id, CS trim, aggressive UBO coalescing, GMEM bias,
+          #    aggressive LOD bias (+0.75), verify MR 44838, and inject NDK/ThinLTO flags
           python3 - << 'EOF'
           import os
           import re
@@ -151,21 +150,84 @@ jobs:
                   print(f"[APPLIED] Guarded tu6_load_state_size CS reservation to A6XX only in tu_pipeline.cc (dev={dev_var}).")
               else:
                   print("[INFO] tu6_load_state_size guard skipped (already guarded or anchor changed).")
-                  for idx, line in enumerate(ptxt.splitlines(), 1):
-                      if "tu6_load_state_size" in line or "tu_pipeline_allocate_cs" in line:
-                          print(f"tu_pipeline.cc:{idx}: {line}")
 
-          # --- C. Dump ir3_nir_analyze_ubo_ranges.c merge_neighbors snippet for next-step UBO tuning ---
+          # --- C. Aggressive UBO range coalescing in ir3_nir_analyze_ubo_ranges.c (gap <= 64B) ---
           ubo_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c"
           if os.path.isfile(ubo_c):
               with open(ubo_c, "r", encoding="utf-8") as f:
-                  ulines = f.readlines()
-              print("=== ir3_nir_analyze_ubo_ranges.c key lines ===")
-              for idx, line in enumerate(ulines, 1):
-                  if any(k in line for k in ("merge_neighbors", "max_upload", "r.start >", "plan_r->end")):
-                      print(f"{idx}: {line.rstrip()}")
+                  utxt = f.read()
 
-          # --- D. Verify upstream MR 44838 (KGSL zero-timeout timeline poll fix) ---
+              ubo_pattern = re.compile(
+                  r'(^[ \t]*)if\s*\(r\.start\s*>\s*plan_r->end\s*\|\|\s*r\.end\s*<\s*plan_r->start\)\s*\n'
+                  r'[ \t]*continue;\s*\n'
+                  r'(?:[ \t]*r\.start\s*=\s*MIN2\(r\.start,\s*plan_r->start\);\s*\n)?'
+                  r'[ \t]*r\.end\s*=\s*MAX2\(r\.end,\s*plan_r->end\);\s*\n'
+                  r'[ \t]*uint32_t\s+added\s*=\s*\(plan_r->start\s*-\s*r\.start\)\s*\+\s*\(r\.end\s*-\s*plan_r->end\);',
+                  flags=re.MULTILINE,
+              )
+              m_ubo = ubo_pattern.search(utxt)
+              if m_ubo:
+                  ind = m_ubo.group(1)
+                  replacement = (
+                      f"{ind}uint32_t gap = 0;\n"
+                      f"{ind}if (r.start > plan_r->end)\n"
+                      f"{ind}   gap = r.start - plan_r->end;\n"
+                      f"{ind}else if (r.end < plan_r->start)\n"
+                      f"{ind}   gap = plan_r->start - r.end;\n"
+                      f"{ind}if (gap > 64)\n"
+                      f"{ind}   continue;\n"
+                      f"{ind}r.start = MIN2(r.start, plan_r->start);\n"
+                      f"{ind}r.end = MAX2(r.end, plan_r->end);\n"
+                      f"{ind}uint32_t added = (r.end - r.start) - (plan_r->end - plan_r->start);"
+                  )
+                  utxt = utxt[:m_ubo.start()] + replacement + utxt[m_ubo.end():]
+                  with open(ubo_c, "w", encoding="utf-8") as f:
+                      f.write(utxt)
+                  print("[APPLIED] Aggressive UBO range coalescing (max_coalesce_gap=64B) in ir3_nir_analyze_ubo_ranges.c.")
+              else:
+                  print("[SKIPPED] UBO coalescing pattern not matched in ir3_nir_analyze_ubo_ranges.c.")
+
+              # Dump merge_neighbors block (lines 95-140) for next-step tuning if needed
+              ulines = utxt.splitlines()
+              print("=== ir3_nir_analyze_ubo_ranges.c lines 95-140 ===")
+              for idx in range(94, min(140, len(ulines))):
+                  print(f"{idx+1}: {ulines[idx]}")
+
+          # --- D. Aggressive GMEM preference & lower small-RP threshold in tu_autotune.cc ---
+          auto_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_autotune.cc"
+          if os.path.isfile(auto_cc):
+              with open(auto_cc, "r", encoding="utf-8") as f:
+                  atxt = f.read()
+              atxt_new, n1 = re.subn(
+                  r'gmem_bandwidth\s*=\s*\(gmem_bandwidth\s*\*\s*11\s*\+\s*total_draw_call_bandwidth\)\s*/\s*10;',
+                  'gmem_bandwidth = (gmem_bandwidth * 9 + total_draw_call_bandwidth) / 10;',
+                  atxt,
+              )
+              atxt_new, n2 = re.subn(
+                  r'(!config\.test\(mod_flag::TUNE_SMALL\)\s*&&\s*rp_state->drawcall_count\s*<\s*)5\b',
+                  r'\g<1>3',
+                  atxt_new,
+              )
+              if n1 or n2:
+                  with open(auto_cc, "w", encoding="utf-8") as f:
+                      f.write(atxt_new)
+                  print(f"[APPLIED] tu_autotune.cc GMEM bias (bw={n1}, small_rp={n2}).")
+              else:
+                  print("[SKIPPED] tu_autotune.cc anchors not matched.")
+
+          # --- E. Dump tu_cs.cc / tu_shader.cc anchors for future CS/robust tuning ---
+          for fname, keys in (
+              ("wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cs.cc", ("tu_cs_init", "bo_size", "default")),
+              ("wn-drivers/mesa_ref/src/freedreno/vulkan/tu_shader.cc", ("robust", "suballoc")),
+          ):
+              if os.path.isfile(fname):
+                  print(f"=== {os.path.basename(fname)} key lines ===")
+                  with open(fname, "r", encoding="utf-8") as f:
+                      for idx, line in enumerate(f, 1):
+                          if any(k in line for k in keys):
+                              print(f"{idx}: {line.rstrip()}")
+
+          # --- F. Verify upstream MR 44838 (KGSL zero-timeout timeline poll fix) ---
           kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
           if os.path.isfile(kgsl_cc):
               with open(kgsl_cc, "r", encoding="utf-8") as f:
@@ -175,7 +237,7 @@ jobs:
               else:
                   print("[WARNING] kgsl_poll_timestamp missing; mesa_ref may lack MR 44838 timeline fix.")
 
-          # --- E. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
+          # --- G. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
           wn_sh = "wn-drivers/build_wn_turnip.sh"
           with open(wn_sh, "r", encoding="utf-8") as f:
               txt = f.read()
@@ -192,7 +254,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- F. Bake profiled_imm autotune defaults (avoids random-sampling FPS jitter) ---
+          # --- H. Bake profiled_imm + aggressive LOD bias (+0.75) defaults ---
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -212,13 +274,14 @@ jobs:
           static void a735_bake_default_env(void) {
               setenv("TU_DEBUG", "noconform", 0);
               setenv("TU_AUTOTUNE_ALGO", "profiled_imm", 0);
+              setenv("TU_Z_LODBIAS", "75", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"[APPLIED] Baked profiled_imm autotune defaults into {target_cc}.")
+              print(f"[APPLIED] Baked profiled_imm + TU_Z_LODBIAS=75 defaults into {target_cc}.")
 
-          # --- G. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF) & strip legacy/debug ---
+          # --- I. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + align-functions) ---
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
@@ -233,6 +296,7 @@ jobs:
               "-fomit-frame-pointer",
               "-fno-math-errno",
               "-ffp-contract=fast",
+              "-falign-functions=32",
               "-ffunction-sections",
               "-fdata-sections",
           ]
@@ -304,7 +368,7 @@ jobs:
 
           assert "-mtune=cortex-a720" in btxt, "Failed to inject CPU tuning flags into build_turnip.sh"
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
-          print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + RTTI/XML/debug stripping.")
+          print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + align-functions=32.")
           EOF
 
       - name: Build & Collect Tuned A735 ZIP
