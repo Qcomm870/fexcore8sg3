@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply v19 A735 patches (restore nobinmerging, dump ir3/tu diffs)
+      - name: Clone repos & apply v20 A735 patches (restore upstream descriptor prefetch, inspect lrz/pipeline)
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -84,9 +84,7 @@ jobs:
             done
 
             for patch_name in \
-              01-u_gralloc-always-use-ubwc-detection.patch \
-              7c14092ffb50622f78f9c466d92f2a6c0fce71a7.patch \
-              ec5a9a6d86133c45d3e42bd3583ba3ad9572c3a2.patch
+              01-u_gralloc-always-use-ubwc-detection.patch
             do
               if [ -n "${VMAP[$patch_name]:-}" ]; then
                 if git apply --check "${VMAP[$patch_name]}" 2>/dev/null; then
@@ -469,13 +467,11 @@ jobs:
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
           print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector + align-functions=32.")
 
-          # --- N. v19 Diagnostics: inspect Vauzi-17/710 & patch diffs on ir3/tu ---
+          # --- N. v20 Diagnostics: verify dropped A710 patches & inspect tu_lrz/tu_pipeline diffs ---
           import subprocess
           for dfile in (
-              "src/freedreno/ir3/ir3_nir_opt_preamble.c",
-              "src/freedreno/ir3/ir3_compiler_nir.c",
-              "src/freedreno/ir3/ir3_sched.c",
-              "src/freedreno/vulkan/tu_cmd_buffer.cc",
+              "src/freedreno/vulkan/tu_lrz.cc",
+              "src/freedreno/vulkan/tu_pipeline.cc",
           ):
               print(f"=== git diff {dfile} ===")
               print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--", dfile], text=True))
