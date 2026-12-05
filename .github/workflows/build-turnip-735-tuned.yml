@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply v15 A735 patches (TU_DEBUG=gmem, drop 3d_load, restore crisp mipmap, ir3_nir opt dump)
+      - name: Clone repos & apply v16 A735 patches (highest_bank_bit=16, FP16 ALU folding)
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -101,7 +101,7 @@ jobs:
             done
           )
 
-          # 2. Apply v13 A735 touchpoints + ir3_nir mediump diagnostics
+          # 2. Apply v16 A735 touchpoints (highest_bank_bit=16, FP16 ALU folding)
           python3 - << 'EOF'
           import os
           import re
@@ -111,6 +111,7 @@ jobs:
           with open(fd_dev, "r", encoding="utf-8") as f:
               dtxt = f.read()
 
+          fd_changed = False
           if "0x07030501" not in dtxt:
               m = re.search(r'(GPUId\([^)]*name="FD735"[^)]*\),)', dtxt)
               if m:
@@ -120,13 +121,31 @@ jobs:
                       + '\n    GPUId(chip_id=0xffff07030501, name="FD735"),'
                   )
                   dtxt = dtxt.replace(m.group(1), inject, 1)
-                  with open(fd_dev, "w", encoding="utf-8") as f:
-                      f.write(dtxt)
+                  fd_changed = True
                   print("[APPLIED] Added 0x07030501 / 0xffff07030501 GPUId entries for FD735.")
               else:
                   print("[WARNING] FD735 block not found in freedreno_devices.py!")
           else:
               print("[OK] 0x07030501 already present in freedreno_devices.py.")
+
+          m_fd735 = re.search(
+              r'(name="FD735".*?fibers_per_sp\s*=\s*128 \* 2 \* 16,\s*\n)(\s*raw_magic_regs\s*=)',
+              dtxt,
+              flags=re.DOTALL,
+          )
+          if m_fd735 and "highest_bank_bit" not in m_fd735.group(0):
+              dtxt = (
+                  dtxt[:m_fd735.start()]
+                  + m_fd735.group(1)
+                  + "        highest_bank_bit = 16,\n"
+                  + m_fd735.group(2)
+                  + dtxt[m_fd735.end():]
+              )
+              fd_changed = True
+              print("[APPLIED] Added highest_bank_bit = 16 to FD735 in freedreno_devices.py.")
+          if fd_changed:
+              with open(fd_dev, "w", encoding="utf-8") as f:
+                  f.write(dtxt)
 
           # --- B. Skip unused A6XX load_state CS space reservation on A7XX+ (tu_pipeline.cc) ---
           pipe_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_pipeline.cc"
@@ -262,7 +281,7 @@ jobs:
                       f.write(ictxt_new)
                   print(f"[APPLIED] ir3_compiler.c v13 tuning: unroll=8 (n={n_unroll}), max_const_geom=512 (n={n_cg}), max_const_frag=512 (n={n_cf}).")
 
-          # --- H. Experimental v14: Force mediump (FP16) on FS color outputs in ir3_nir.c ---
+          # --- H. Experimental v16: Force mediump (FP16) on FS color outputs + fold into FP16 ALU ---
           ir3_nir = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir.c"
           if os.path.isfile(ir3_nir):
               with open(ir3_nir, "r", encoding="utf-8") as f:
@@ -276,34 +295,15 @@ jobs:
                       "            var->data.precision = GLSL_PRECISION_MEDIUM;\n"
                       "         }\n"
                       "      }\n"
-                      "      " + target_out
+                      "      " + target_out + "\n"
+                      "      NIR_PASS(_, s, nir_opt_algebraic);\n"
+                      "      NIR_PASS(_, s, nir_opt_copy_propagate);\n"
+                      "      NIR_PASS(_, s, nir_opt_dce);"
                   )
                   ntxt = ntxt.replace(target_out, inject_fp16, 1)
                   with open(ir3_nir, "w", encoding="utf-8") as f:
                       f.write(ntxt)
-                  print("[APPLIED] Experimental FP16 color output precision (GLSL_PRECISION_MEDIUM) in ir3_nir.c.")
-              print("=== ir3_nir.c post-mediump lines (1106-1165) ===")
-              with open(ir3_nir, "r", encoding="utf-8") as f:
-                  for idx, line in enumerate(f, 1):
-                      if 1106 <= idx <= 1165:
-                          print(f"{idx}: {line.rstrip()}")
-
-          # --- H2. Diagnostic dump: ir3_nir.c optimization loop (930-1055) ---
-          if os.path.isfile(ir3_nir):
-              print("=== ir3_nir.c opt loop (930-1055) ===")
-              with open(ir3_nir, "r", encoding="utf-8") as f:
-                  for idx, line in enumerate(f, 1):
-                      if 930 <= idx <= 1055:
-                          print(f"{idx}: {line.rstrip()}")
-
-          # --- H3. Diagnostic dump: find 732 / 730 in freedreno_devices.py ---
-          with open(fd_dev, "r", encoding="utf-8") as f:
-              fd_lines = f.readlines()
-          print("=== freedreno_devices.py 732/730 matches ===")
-          for i, ln in enumerate(fd_lines):
-              if "732" in ln or "730" in ln:
-                  for j in range(max(0, i - 2), min(len(fd_lines), i + 30)):
-                      print(f"{j+1}: {fd_lines[j].rstrip()}")
+                  print("[APPLIED] Experimental FP16 color output precision + algebraic/copy_prop/dce folding in ir3_nir.c.")
 
           # --- I. Aggressive GMEM preference (50% bias) & lower small-RP threshold (< 2) in tu_autotune.cc ---
           auto_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_autotune.cc"
