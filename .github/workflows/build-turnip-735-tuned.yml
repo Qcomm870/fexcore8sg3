@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply v11 A735 patches + deep ir3/tile/device diagnostics
+      - name: Clone repos & apply v12 A735 patches (nocb, ir3 unroll=16, max_const=512, prefer_gmem, TMU relief)
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -101,7 +101,7 @@ jobs:
             done
           )
 
-          # 2. Apply v11 A735 touchpoints + deep diagnostic dumps (a7xx_base/gen2, ir3_compiler, ir3_nir, tu_tile_config)
+          # 2. Apply v12 A735 touchpoints + highest_bank_bit/ir3 diagnostics
           python3 - << 'EOF'
           import os
           import re
@@ -127,15 +127,6 @@ jobs:
                   print("[WARNING] FD735 block not found in freedreno_devices.py!")
           else:
               print("[OK] 0x07030501 already present in freedreno_devices.py.")
-
-          # Diagnostic dump: a7xx_base / a7xx_gen2 / a7xx_gen3 props
-          print("=== freedreno_devices.py a7xx_base/gen2/gen3 ===")
-          dlines = dtxt.splitlines()
-          for idx, line in enumerate(dlines, 1):
-              if any(tag in line for tag in ("a7xx_base =", "a7xx_gen2 =", "a7xx_gen3 =")):
-                  for j in range(max(0, idx - 1), min(len(dlines), idx + 35)):
-                      print(f"{j+1}: {dlines[j]}")
-                  print("---")
 
           # --- B. Skip unused A6XX load_state CS space reservation on A7XX+ (tu_pipeline.cc) ---
           pipe_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_pipeline.cc"
@@ -251,7 +242,38 @@ jobs:
                       f.write(utxt)
                   print("[APPLIED] Experimental UBO range coalescing (max_coalesce_gap=256B) in ir3_nir_analyze_ubo_ranges.c.")
 
-          # --- G. Aggressive GMEM preference (30% bias) & lower small-RP threshold (< 2) in tu_autotune.cc ---
+          # --- G. Experimental v12: ir3_compiler.c (max_unroll=16, max_const_geom/frag=512) ---
+          ir3_comp = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_compiler.c"
+          if os.path.isfile(ir3_comp):
+              with open(ir3_comp, "r", encoding="utf-8") as f:
+                  ictxt = f.read()
+              ictxt_new, n_unroll = re.subn(
+                  r'(\.max_unroll_iterations\s*=\s*)32\b',
+                  r'\g<1>16',
+                  ictxt,
+              )
+              ictxt_new, n_cg = re.subn(
+                  r'(compiler->max_const_geom\s*=\s*)448\b',
+                  r'\g<1>512',
+                  ictxt_new,
+              )
+              ictxt_new, n_cf = re.subn(
+                  r'(compiler->max_const_frag\s*=\s*)448\b',
+                  r'\g<1>512',
+                  ictxt_new,
+              )
+              if n_unroll or n_cg or n_cf:
+                  with open(ir3_comp, "w", encoding="utf-8") as f:
+                      f.write(ictxt_new)
+                  print(f"[APPLIED] ir3_compiler.c v12 tuning: unroll=16 (n={n_unroll}), max_const_geom=512 (n={n_cg}), max_const_frag=512 (n={n_cf}).")
+
+              # Diagnostic dump: ir3_base_options (lines 110-195)
+              print("=== ir3_compiler.c ir3_base_options ===")
+              for idx, line in enumerate(ictxt_new.splitlines(), 1):
+                  if 110 <= idx <= 195:
+                      print(f"{idx}: {line}")
+
+          # --- H. Aggressive GMEM preference (30% bias) & lower small-RP threshold (< 2) in tu_autotune.cc ---
           auto_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_autotune.cc"
           if os.path.isfile(auto_cc):
               with open(auto_cc, "r", encoding="utf-8") as f:
@@ -271,40 +293,19 @@ jobs:
                       f.write(atxt_new)
                   print(f"[APPLIED] tu_autotune.cc aggressive GMEM bias (bw={n1}, small_rp={n2}).")
 
-          # --- H. Deep Diagnostic Dumps: ir3_compiler.c, ir3_nir.c, tu_tile_config.cc ---
-          ir3_comp = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_compiler.c"
-          if os.path.isfile(ir3_comp):
-              print("=== ir3_compiler.c key options ===")
-              with open(ir3_comp, "r", encoding="utf-8") as f:
-                  for idx, line in enumerate(f, 1):
-                      if any(k in line for k in (
-                          "max_unroll", "lower_fdiv", "lower_fsqrt", "lower_mediump",
-                          "fuse_ffma", "double_threadsize", "max_const", "nir_options",
-                          "has_alias", "delay", "preamble", "reg_size"
-                      )):
-                          print(f"{idx}: {line.rstrip()}")
+          # --- I. Diagnostic dump: highest_bank_bit in freedreno_dev_info.c & fd6_layout.c ---
+          for fname in (
+              "wn-drivers/mesa_ref/src/freedreno/common/freedreno_dev_info.c",
+              "wn-drivers/mesa_ref/src/freedreno/fdl/fd6_layout.c",
+          ):
+              if os.path.isfile(fname):
+                  print(f"=== {os.path.basename(fname)} highest_bank_bit ===")
+                  with open(fname, "r", encoding="utf-8") as f:
+                      for idx, line in enumerate(f, 1):
+                          if "highest_bank_bit" in line or "ubwc_swizzle" in line:
+                              print(f"{idx}: {line.rstrip()}")
 
-          ir3_nir = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir.c"
-          if os.path.isfile(ir3_nir):
-              print("=== ir3_nir.c optimization passes ===")
-              with open(ir3_nir, "r", encoding="utf-8") as f:
-                  for idx, line in enumerate(f, 1):
-                      if any(k in line for k in (
-                          "preamble", "mediump", "fdiv", "unroll", "fp16", "tex_prefetch"
-                      )):
-                          print(f"{idx}: {line.rstrip()}")
-
-          tile_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_tile_config.cc"
-          if os.path.isfile(tile_cc):
-              print("=== tu_tile_config.cc key lines ===")
-              with open(tile_cc, "r", encoding="utf-8") as f:
-                  for idx, line in enumerate(f, 1):
-                      if any(k in line for k in (
-                          "gmem_size", "tile_align", "concurrent_binning", "bin_merging", "num_ccu"
-                      )):
-                          print(f"{idx}: {line.rstrip()}")
-
-          # --- I. Verify upstream MR 44838 (KGSL zero-timeout timeline poll fix) ---
+          # --- J. Verify upstream MR 44838 (KGSL zero-timeout timeline poll fix) ---
           kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
           if os.path.isfile(kgsl_cc):
               with open(kgsl_cc, "r", encoding="utf-8") as f:
@@ -312,7 +313,7 @@ jobs:
               if "kgsl_poll_timestamp" in kgsl_txt:
                   print("[OK] Upstream MR 44838 (kgsl_poll_timestamp) is present.")
 
-          # --- J. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
+          # --- K. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
           wn_sh = "wn-drivers/build_wn_turnip.sh"
           with open(wn_sh, "r", encoding="utf-8") as f:
               txt = f.read()
@@ -329,7 +330,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- K. Experimental v11: Add hiprio + gmem_warmup to TU_DEBUG default ---
+          # --- L. Bake nocb (verified most stable at 25 FPS) + hiprio + gmem_warmup + prefer_gmem + LOD +1.50 ---
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -347,16 +348,16 @@ jobs:
           #include <stdlib.h>
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
-              setenv("TU_DEBUG", "noconform,hiprio,gmem_warmup", 0);
+              setenv("TU_DEBUG", "noconform,hiprio,gmem_warmup,nocb", 0);
               setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 0);
               setenv("TU_Z_LODBIAS", "150", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"[APPLIED] Baked noconform,hiprio,gmem_warmup + prefer_gmem + TU_Z_LODBIAS=150 into {target_cc}.")
+              print(f"[APPLIED] Baked noconform,hiprio,gmem_warmup,nocb + prefer_gmem + TU_Z_LODBIAS=150 into {target_cc}.")
 
-          # --- L. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector) ---
+          # --- M. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector) ---
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
