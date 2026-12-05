@@ -82,7 +82,6 @@ jobs:
 
             for patch_name in \
               01-u_gralloc-always-use-ubwc-detection.patch \
-              02-tu-lrz-reuse-dont-care-in-sysmem.patch \
               7c14092ffb50622f78f9c466d92f2a6c0fce71a7.patch \
               ec5a9a6d86133c45d3e42bd3583ba3ad9572c3a2.patch
             do
@@ -99,7 +98,7 @@ jobs:
             done
           )
 
-          # 2. Isolate WinNative EXTRA_SCRIPT, bake minimal noconform/cache defaults,
+          # 2. Isolate WinNative EXTRA_SCRIPT, bake noconform,sysmem + 2G shader cache,
           #    strip unused Mesa subsystems, and apply ARMv8.2-A/Cortex-A720 + ThinLTO flags
           python3 - << 'EOF'
           import os
@@ -138,13 +137,13 @@ jobs:
           #include <stdlib.h>
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
-              setenv("TU_DEBUG", "noconform", 0);
+              setenv("TU_DEBUG", "noconform,sysmem", 0);
               setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"Baked TU_DEBUG=noconform + 2G cache cap into {target_cc}.")
+              print(f"Baked TU_DEBUG=noconform,sysmem + 2G cache cap into {target_cc}.")
 
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
