@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply v17 A735 patches (drop gmem from TU_DEBUG, keep HBB=16 + FP16, dump FD740/750)
+      - name: Clone repos & apply v18 A735 patches (drop nobinmerging, extended diagnostics)
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -147,13 +147,13 @@ jobs:
               with open(fd_dev, "w", encoding="utf-8") as f:
                   f.write(dtxt)
 
-          # --- A2. Diagnostic dump: compare a7xx_gen2 / FD740 / FD750 in freedreno_devices.py ---
+          # --- A2. Extended Diagnostic dump (v18): FD735, a7xx_gen3, tu_autotune.cc ---
           with open(fd_dev, "r", encoding="utf-8") as f:
               fd_lines = f.readlines()
-          print("=== freedreno_devices.py a7xx_gen2 / FD740 / FD750 ===")
+          print("=== freedreno_devices.py a7xx_gen3 / FD735 ===")
           for i, ln in enumerate(fd_lines):
-              if any(k in ln for k in ("a7xx_gen2 =", 'name="FD740"', 'name="FD750"')):
-                  for j in range(max(0, i - 1), min(len(fd_lines), i + 32)):
+              if any(k in ln for k in ("a7xx_gen3 =", 'name="FD735"')):
+                  for j in range(max(0, i - 1), min(len(fd_lines), i + 45)):
                       print(f"{j+1}: {fd_lines[j].rstrip()}")
 
           # --- B. Skip unused A6XX load_state CS space reservation on A7XX+ (tu_pipeline.cc) ---
@@ -359,7 +359,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- L. v17: Bake noconform,hiprio,gmem_warmup,nocb,nobinmerging (no forced gmem) + prefer_gmem + LOD +1.50 ---
+          # --- L. v18: Bake noconform,hiprio,gmem_warmup,nocb (drop nobinmerging) + prefer_gmem + LOD +1.50 ---
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -377,14 +377,14 @@ jobs:
           #include <stdlib.h>
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
-              setenv("TU_DEBUG", "noconform,hiprio,gmem_warmup,nocb,nobinmerging", 0);
+              setenv("TU_DEBUG", "noconform,hiprio,gmem_warmup,nocb", 0);
               setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 0);
               setenv("TU_Z_LODBIAS", "45", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"[APPLIED] Baked noconform,hiprio,gmem_warmup,nocb,nobinmerging + prefer_gmem + TU_Z_LODBIAS=45 into {target_cc}.")
+              print(f"[APPLIED] Baked noconform,hiprio,gmem_warmup,nocb + prefer_gmem + TU_Z_LODBIAS=45 into {target_cc}.")
 
           # --- M. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector) ---
           bt_sh = "wn-drivers/build_turnip.sh"
@@ -475,6 +475,22 @@ jobs:
           assert "-mtune=cortex-a720" in btxt, "Failed to inject CPU tuning flags into build_turnip.sh"
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
           print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector + align-functions=32.")
+
+# --- N. v18 Extended Diagnostics: tu_autotune.cc + active git diff --stat ---
+if os.path.isfile(auto_cc):
+    print("=== tu_autotune.cc decision logic ===")
+    with open(auto_cc, "r", encoding="utf-8") as f:
+        alines = f.readlines()
+    for i, ln in enumerate(alines):
+        if "gmem_bandwidth" in ln or "prefer_gmem" in ln:
+            for j in range(max(0, i - 10), min(len(alines), i + 20)):
+                print(f"{j+1}: {alines[j].rstrip()}")
+            break
+
+import subprocess
+print("=== git diff --stat (all active patches in mesa_ref) ===")
+print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
+
           EOF
 
       - name: Build & Collect Tuned A735 ZIP
