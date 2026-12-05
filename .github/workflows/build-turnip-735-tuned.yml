@@ -40,7 +40,7 @@ jobs:
           git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
-          # 1. Extract patches from ALL Vauzi-17/710 branches (main, sw, win, unified, vita, etc.)
+          # 1. Extract patches from ALL Vauzi-17/710 branches
           mkdir -p "$PWD/vauzi-patches"
           (
             cd "$PWD/vauzi-710"
@@ -60,6 +60,8 @@ jobs:
               30-tu-z-mutable.py \
               31-tu-z-lrz-rescue.py \
               32-tu-z-texfast.py \
+              36-tu-z-sysmem-only.py \
+              55-tu-lrz-dir-change-no-invalidate.py \
               60-tu-sysmem-wfi-relax.py \
               61-tu-lrz-fs-sideeffects-no-invalidate.py \
               62-tu-draw-state-skip-identical.py \
@@ -98,12 +100,45 @@ jobs:
             done
           )
 
-          # 2. Isolate WinNative EXTRA_SCRIPT, bake noconform,sysmem + 2G shader cache,
-          #    strip unused Mesa subsystems, and apply ARMv8.2-A/Cortex-A720 + ThinLTO flags
+          # 2. Verify FD735 chip_id (0x07030501), check MR 44838 KGSL timeline fix,
+          #    isolate WinNative EXTRA_SCRIPT, bake defaults, and strip unused Mesa subsystems
           python3 - << 'EOF'
           import os
           import re
 
+          # --- A. Ensure FD735 recognizes 0x07030501 in freedreno_devices.py ---
+          fd_dev = "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"
+          with open(fd_dev, "r", encoding="utf-8") as f:
+              dtxt = f.read()
+
+          if "0x07030501" not in dtxt:
+              m = re.search(r'(GPUId\([^)]*name="FD735"[^)]*\),)', dtxt)
+              if m:
+                  inject = (
+                      m.group(1)
+                      + '\n    GPUId(chip_id=0x07030501, name="FD735"),'
+                      + '\n    GPUId(chip_id=0xffff07030501, name="FD735"),'
+                  )
+                  dtxt = dtxt.replace(m.group(1), inject, 1)
+                  with open(fd_dev, "w", encoding="utf-8") as f:
+                      f.write(dtxt)
+                  print("[APPLIED] Added 0x07030501 / 0xffff07030501 GPUId entries for FD735.")
+              else:
+                  print("[WARNING] FD735 block not found in freedreno_devices.py!")
+          else:
+              print("[OK] 0x07030501 already present in freedreno_devices.py.")
+
+          # --- B. Verify upstream MR 44838 (KGSL zero-timeout timeline poll fix) ---
+          kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
+          if os.path.isfile(kgsl_cc):
+              with open(kgsl_cc, "r", encoding="utf-8") as f:
+                  kgsl_txt = f.read()
+              if "kgsl_poll_timestamp" in kgsl_txt:
+                  print("[OK] Upstream MR 44838 (kgsl_poll_timestamp) is present.")
+              else:
+                  print("[WARNING] kgsl_poll_timestamp missing; mesa_ref may lack MR 44838 timeline fix.")
+
+          # --- C. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
           wn_sh = "wn-drivers/build_wn_turnip.sh"
           with open(wn_sh, "r", encoding="utf-8") as f:
               txt = f.read()
@@ -118,8 +153,9 @@ jobs:
           if n:
               with open(wn_sh, "w", encoding="utf-8") as f:
                   f.write(txt_new)
-              print("Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches only.")
+              print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
+          # --- D. Bake sysmem / autotune fallback env without GPU clock forcing ---
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -138,13 +174,15 @@ jobs:
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
               setenv("TU_DEBUG", "noconform,sysmem", 0);
-              setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 0);
+              setenv("TU_AUTOTUNE_ALGO", "prefer_sysmem", 0);
+              setenv("TU_AUTOTUNE_FLAGS", "tune_small", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"Baked TU_DEBUG=noconform,sysmem + 2G cache cap into {target_cc}.")
+              print(f"[APPLIED] Baked default sysmem/autotune env into {target_cc}.")
 
+          # --- E. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO) & strip legacy/debug ---
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
@@ -184,6 +222,8 @@ jobs:
               "-Doptimization=3",
               "-Db_ndebug=true",
               "-Dstrip=true",
+              "-Dcpp_rtti=false",
+              "-Dxmlconfig=disabled",
               "-Dvulkan-layers=",
               "-Dgallium-drivers=",
               "-Dllvm=disabled",
@@ -221,7 +261,7 @@ jobs:
 
           assert "-mtune=cortex-a720" in btxt, "Failed to inject CPU tuning flags into build_turnip.sh"
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
-          print("Verified ARMv8.2-A + Cortex-A720 + ThinLTO C/C++ flags, dead-code stripping, and disabled unused Mesa subsystems.")
+          print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + RTTI/XML/debug stripping.")
           EOF
 
       - name: Build & Collect Tuned A735 ZIP
