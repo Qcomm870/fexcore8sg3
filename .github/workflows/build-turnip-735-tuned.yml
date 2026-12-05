@@ -33,10 +33,11 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply A735 stream, shader, UBWC, LRZ & compiler optimizations
+      - name: Clone repos & apply A735 stream, shader, memory, UBWC, LRZ & compiler optimizations
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
+          git clone --depth 1 https://github.com/Droid-Deck/Drivers.git dd-drivers
           git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
@@ -82,6 +83,7 @@ jobs:
 
             for patch_name in \
               01-u_gralloc-always-use-ubwc-detection.patch \
+              09-tu-ir3-subgroup-half-warp.patch \
               7c14092ffb50622f78f9c466d92f2a6c0fce71a7.patch \
               ec5a9a6d86133c45d3e42bd3583ba3ad9572c3a2.patch
             do
@@ -96,6 +98,37 @@ jobs:
                 echo "[NOT FOUND] $patch_name"
               fi
             done
+
+            # 1b. Apply Droid-Deck/Drivers Android-safe memory, CS BO & pipeline patches
+            DD_DIR="$OLDPWD/dd-drivers/patches"
+            for dd_py in \
+              "$DD_DIR/scripts/tu_serialized_retained_nir.py" \
+              "$DD_DIR/scripts/process_heap_usage.py"
+            do
+              if [ -f "$dd_py" ]; then
+                if python3 "$dd_py"; then
+                  echo "[APPLIED] dd/$(basename "$dd_py")"
+                else
+                  echo "[SKIPPED] dd/$(basename "$dd_py") (context changed or already upstream)"
+                fi
+              fi
+            done
+
+            shopt -s nullglob
+            for dd_patch in \
+              "$DD_DIR/tu/0001"*.patch \
+              "$DD_DIR/tu/0002"*.patch \
+              "$DD_DIR/tu/0003"*.patch \
+              "$DD_DIR/nir/0001"*.patch
+            do
+              if git apply --check "$dd_patch" 2>/dev/null; then
+                git apply "$dd_patch"
+                echo "[APPLIED] dd/$(basename "$dd_patch")"
+              else
+                echo "[SKIPPED] dd/$(basename "$dd_patch") (context changed or already upstream)"
+              fi
+            done
+            shopt -u nullglob
           )
 
           # 2. Isolate WinNative EXTRA_SCRIPT, bake minimal noconform/cache defaults,
