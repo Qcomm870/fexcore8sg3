@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply A735 profiled autotune, wave64, shader, memory, UBWC & LRZ optimizations
+      - name: Clone repos & apply A735 profiled_imm, rast-order, shader, memory, UBWC & LRZ optimizations
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -49,20 +49,15 @@ jobs:
             done
           )
 
-          echo "=== Available Vauzi-17/710 patches ==="
-          find "$PWD/vauzi-patches" "$PWD/vauzi-710" -type f \( -name "*.py" -o -name "*.patch" \) | sort
-          echo "=== Available WinNative-Emu patches ==="
-          ls -1 "$PWD/wn-drivers/patches" || true
-
           declare -A VMAP
           while IFS= read -r fpath; do
             VMAP["$(basename "$fpath")"]="$fpath"
           done < <(find "$PWD/vauzi-patches" "$PWD/vauzi-710" -type f \( -name "*.py" -o -name "*.patch" \))
 
           # NOTE:
-          # - 36-tu-z-sysmem-only.py removed: let profiled autotuner decide GMEM vs sysmem per-RP.
-          # - 09-tu-ir3-subgroup-half-warp.patch removed: wave32 can push A7xx DXVK/VKD3D onto slower paths;
-          #   keep native wave64 on Adreno 735 (wave_granularity = 2).
+          # - 36-tu-z-sysmem-only.py removed: let profiled_imm autotuner decide GMEM vs sysmem per-RP.
+          # - 09-tu-ir3-subgroup-half-warp.patch removed: keep native wave64 on Adreno 735.
+          # - Added 70-tu-skip-rast-order-barriers.py & 72-tu-rast-order-prim-mode.py to cut pipeline stalls.
           (
             cd wn-drivers/mesa_ref
             for script in \
@@ -74,7 +69,9 @@ jobs:
               62-tu-draw-state-skip-identical.py \
               63-ir3-sched-prefer-lower-live.py \
               65-tu-z-shader-cache.py \
+              70-tu-skip-rast-order-barriers.py \
               71-tu-lrz-no-sticky-stencil-disable.py \
+              72-tu-rast-order-prim-mode.py \
               73-tu-vb-dedup.py \
               74-tu-cached-coherent-staging.py \
               75-tu-sample-shading-gate.py
@@ -109,7 +106,8 @@ jobs:
           )
 
           # 2. Verify FD735 chip_id (0x07030501), check MR 44838 KGSL timeline fix,
-          #    isolate EXTRA_SCRIPT, bake profiled autotune defaults,
+          #    isolate EXTRA_SCRIPT, bake profiled_imm autotune defaults,
+          #    dump FD735/autotune/UBO-range snippets for next-step tuning,
           #    and apply ARMv8.2-A/Cortex-A720 + ThinLTO + ICF flags
           python3 - << 'EOF'
           import os
@@ -136,6 +134,10 @@ jobs:
                   print("[WARNING] FD735 block not found in freedreno_devices.py!")
           else:
               print("[OK] 0x07030501 already present in freedreno_devices.py.")
+
+          print("=== FD735 freedreno_devices.py snippet ===")
+          for m_blk in re.finditer(r'(a7xx_735\s*=\s*A7XXProps\([\s\S]*?\)|GPUId\([^)]*FD735[\s\S]*?\)\))', dtxt):
+              print(m_blk.group(1)[:1200])
 
           # --- B. Verify upstream MR 44838 (KGSL zero-timeout timeline poll fix) ---
           kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
@@ -164,7 +166,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- D. Bake GPU-timestamp profiled autotune defaults (no blind big_gmem forcing) ---
+          # --- D. Bake profiled_imm autotune defaults (avoids random-sampling FPS jitter) ---
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -183,13 +185,22 @@ jobs:
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
               setenv("TU_DEBUG", "noconform", 0);
-              setenv("TU_AUTOTUNE_ALGO", "profiled", 0);
-              setenv("TU_AUTOTUNE_FLAGS", "tune_small", 0);
+              setenv("TU_AUTOTUNE_ALGO", "profiled_imm", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"[APPLIED] Baked profiled autotune defaults into {target_cc}.")
+              print(f"[APPLIED] Baked profiled_imm autotune defaults into {target_cc}.")
+
+          # Dump tu_autotune.cc decision lines for diagnostics
+          at_cc = os.path.join(tu_dir, "tu_autotune.cc")
+          if os.path.isfile(at_cc):
+              with open(at_cc, "r", encoding="utf-8") as f:
+                  at_lines = f.readlines()
+              print("=== tu_autotune.cc key lines ===")
+              for idx, line in enumerate(at_lines, 1):
+                  if any(k in line for k in ("drawcall", "tune_small", "big_gmem", "fallback_use_bypass", "11", "result_bandwidth")):
+                      print(f"{idx}: {line.rstrip()}")
 
           # --- E. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF) & strip legacy/debug ---
           bt_sh = "wn-drivers/build_turnip.sh"
