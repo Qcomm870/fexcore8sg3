@@ -40,7 +40,7 @@ jobs:
           git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
-          # 1. Extract patches from ALL Vauzi-17/710 branches (main, sw, win, unified, etc.)
+          # 1. Extract patches from ALL Vauzi-17/710 branches (main, sw, win, unified, vita, etc.)
           mkdir -p "$PWD/vauzi-patches"
           (
             cd "$PWD/vauzi-710"
@@ -60,11 +60,12 @@ jobs:
               30-tu-z-mutable.py \
               31-tu-z-lrz-rescue.py \
               32-tu-z-texfast.py \
-              55-tu-lrz-dir-change-no-invalidate.py \
               60-tu-sysmem-wfi-relax.py \
               61-tu-lrz-fs-sideeffects-no-invalidate.py \
               62-tu-draw-state-skip-identical.py \
               63-ir3-sched-prefer-lower-live.py \
+              71-tu-lrz-no-sticky-stencil-disable.py \
+              73-tu-vb-dedup.py \
               75-tu-sample-shading-gate.py
             do
               if [ -n "${VMAP[$script]:-}" ]; then
@@ -80,7 +81,6 @@ jobs:
 
             for patch_name in \
               01-u_gralloc-always-use-ubwc-detection.patch \
-              02-tu-lrz-reuse-dont-care-in-sysmem.patch \
               7c14092ffb50622f78f9c466d92f2a6c0fce71a7.patch \
               ec5a9a6d86133c45d3e42bd3583ba3ad9572c3a2.patch
             do
