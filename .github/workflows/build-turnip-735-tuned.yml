@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply v13 A735 patches (nobinmerging, nocb, ir3 unroll=8, GMEM 50% bias, max_const=512)
+      - name: Clone repos & apply v14 A735 patches (FP16 FS color out, 3d_load, nobinmerging, nocb, ir3 unroll=8, GMEM 50% bias)
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -267,14 +267,40 @@ jobs:
                       f.write(ictxt_new)
                   print(f"[APPLIED] ir3_compiler.c v13 tuning: unroll=8 (n={n_unroll}), max_const_geom=512 (n={n_cg}), max_const_frag=512 (n={n_cf}).")
 
-          # --- H. Diagnostic dump: ir3_nir.c mediump lines (1055-1105) ---
+          # --- H. Experimental v14: Force mediump (FP16) on FS color outputs in ir3_nir.c ---
           ir3_nir = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir.c"
           if os.path.isfile(ir3_nir):
-              print("=== ir3_nir.c mediump lines ===")
+              with open(ir3_nir, "r", encoding="utf-8") as f:
+                  ntxt = f.read()
+              target_out = "NIR_PASS(_, s, nir_lower_mediump_io, nir_var_shader_out, 0, false);"
+              if target_out in ntxt and "FRAG_RESULT_DATA0" not in ntxt.split(target_out)[0][-300:]:
+                  inject_fp16 = (
+                      "nir_foreach_shader_out_variable(var, s) {\n"
+                      "         if (var->data.location >= FRAG_RESULT_DATA0 &&\n"
+                      "             var->data.precision == GLSL_PRECISION_NONE) {\n"
+                      "            var->data.precision = GLSL_PRECISION_MEDIUM;\n"
+                      "         }\n"
+                      "      }\n"
+                      "      " + target_out
+                  )
+                  ntxt = ntxt.replace(target_out, inject_fp16, 1)
+                  with open(ir3_nir, "w", encoding="utf-8") as f:
+                      f.write(ntxt)
+                  print("[APPLIED] Experimental FP16 color output precision (GLSL_PRECISION_MEDIUM) in ir3_nir.c.")
+              print("=== ir3_nir.c post-mediump lines (1106-1165) ===")
               with open(ir3_nir, "r", encoding="utf-8") as f:
                   for idx, line in enumerate(f, 1):
-                      if 1055 <= idx <= 1105:
+                      if 1106 <= idx <= 1165:
                           print(f"{idx}: {line.rstrip()}")
+
+          # --- H2. Diagnostic dump: FD732 vs FD735 in freedreno_devices.py ---
+          with open(fd_dev, "r", encoding="utf-8") as f:
+              fd_lines = f.readlines()
+          print("=== freedreno_devices.py FD732/FD735 ===")
+          for i, ln in enumerate(fd_lines):
+              if 'name="FD732"' in ln or 'name="FD735"' in ln:
+                  for j in range(max(0, i - 2), min(len(fd_lines), i + 35)):
+                      print(f"{j+1}: {fd_lines[j].rstrip()}")
 
           # --- I. Aggressive GMEM preference (50% bias) & lower small-RP threshold (< 2) in tu_autotune.cc ---
           auto_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_autotune.cc"
@@ -339,14 +365,14 @@ jobs:
           #include <stdlib.h>
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
-              setenv("TU_DEBUG", "noconform,hiprio,gmem_warmup,nocb,nobinmerging", 0);
+              setenv("TU_DEBUG", "noconform,hiprio,gmem_warmup,nocb,nobinmerging,3d_load", 0);
               setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 0);
               setenv("TU_Z_LODBIAS", "150", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"[APPLIED] Baked noconform,hiprio,gmem_warmup,nocb,nobinmerging + prefer_gmem + TU_Z_LODBIAS=150 into {target_cc}.")
+              print(f"[APPLIED] Baked noconform,hiprio,gmem_warmup,nocb,nobinmerging,3d_load + prefer_gmem + TU_Z_LODBIAS=150 into {target_cc}.")
 
           # --- M. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector) ---
           bt_sh = "wn-drivers/build_turnip.sh"
