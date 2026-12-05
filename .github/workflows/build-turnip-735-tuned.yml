@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply A735 GMEM/Autotune, shader, memory, UBWC & LRZ optimizations
+      - name: Clone repos & apply A735 profiled autotune, wave64, shader, memory, UBWC & LRZ optimizations
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -49,13 +49,20 @@ jobs:
             done
           )
 
+          echo "=== Available Vauzi-17/710 patches ==="
+          find "$PWD/vauzi-patches" "$PWD/vauzi-710" -type f \( -name "*.py" -o -name "*.patch" \) | sort
+          echo "=== Available WinNative-Emu patches ==="
+          ls -1 "$PWD/wn-drivers/patches" || true
+
           declare -A VMAP
           while IFS= read -r fpath; do
             VMAP["$(basename "$fpath")"]="$fpath"
           done < <(find "$PWD/vauzi-patches" "$PWD/vauzi-710" -type f \( -name "*.py" -o -name "*.patch" \))
 
-          # NOTE: 36-tu-z-sysmem-only.py intentionally removed so heavy 3D passes
-          # (deferred lighting/blending/depth) use on-chip GMEM instead of saturating DDR.
+          # NOTE:
+          # - 36-tu-z-sysmem-only.py removed: let profiled autotuner decide GMEM vs sysmem per-RP.
+          # - 09-tu-ir3-subgroup-half-warp.patch removed: wave32 can push A7xx DXVK/VKD3D onto slower paths;
+          #   keep native wave64 on Adreno 735 (wave_granularity = 2).
           (
             cd wn-drivers/mesa_ref
             for script in \
@@ -85,7 +92,6 @@ jobs:
 
             for patch_name in \
               01-u_gralloc-always-use-ubwc-detection.patch \
-              09-tu-ir3-subgroup-half-warp.patch \
               7c14092ffb50622f78f9c466d92f2a6c0fce71a7.patch \
               ec5a9a6d86133c45d3e42bd3583ba3ad9572c3a2.patch
             do
@@ -103,8 +109,8 @@ jobs:
           )
 
           # 2. Verify FD735 chip_id (0x07030501), check MR 44838 KGSL timeline fix,
-          #    isolate EXTRA_SCRIPT, bake GMEM-friendly autotune defaults,
-          #    and apply ARMv8.2-A/Cortex-A720 + ThinLTO flags
+          #    isolate EXTRA_SCRIPT, bake profiled autotune defaults,
+          #    and apply ARMv8.2-A/Cortex-A720 + ThinLTO + ICF flags
           python3 - << 'EOF'
           import os
           import re
@@ -158,7 +164,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- D. Bake GMEM-enabled autotune defaults (big_gmem,tune_small) ---
+          # --- D. Bake GPU-timestamp profiled autotune defaults (no blind big_gmem forcing) ---
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -177,15 +183,15 @@ jobs:
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
               setenv("TU_DEBUG", "noconform", 0);
-              setenv("TU_AUTOTUNE_ALGO", "bandwidth", 0);
-              setenv("TU_AUTOTUNE_FLAGS", "big_gmem,tune_small", 0);
+              setenv("TU_AUTOTUNE_ALGO", "profiled", 0);
+              setenv("TU_AUTOTUNE_FLAGS", "tune_small", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"[APPLIED] Baked GMEM-enabled autotune defaults into {target_cc}.")
+              print(f"[APPLIED] Baked profiled autotune defaults into {target_cc}.")
 
-          # --- E. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO) & strip legacy/debug ---
+          # --- E. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF) & strip legacy/debug ---
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
@@ -213,7 +219,14 @@ jobs:
           ):
               btxt = re.sub(pattern, r"\1" + quoted_flags + ", ", btxt)
 
-          link_list = ["-flto=thin", "-fuse-ld=lld", "-Wl,--lto-O3", "-Wl,-O2", "-Wl,--gc-sections"]
+          link_list = [
+              "-flto=thin",
+              "-fuse-ld=lld",
+              "-Wl,--lto-O3",
+              "-Wl,-O2",
+              "-Wl,--gc-sections",
+              "-Wl,--icf=safe",
+          ]
           link_flags = ", ".join(f"'{fl}'" for fl in link_list)
           for lpattern in (
               r"(?<!-D)(\bc_link_args\s*=\s*\[)",
@@ -264,7 +277,7 @@ jobs:
 
           assert "-mtune=cortex-a720" in btxt, "Failed to inject CPU tuning flags into build_turnip.sh"
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
-          print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + RTTI/XML/debug stripping.")
+          print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + RTTI/XML/debug stripping.")
           EOF
 
       - name: Build & Collect Tuned A735 ZIP
