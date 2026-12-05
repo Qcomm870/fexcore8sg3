@@ -33,12 +33,10 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply A735 stream, shader, memory, UBWC, LRZ & compiler optimizations
+      - name: Clone repos & apply A735 stream, shader, memory, UBWC & LRZ optimizations
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
-          git clone --depth 1 https://github.com/Droid-Deck/Drivers.git dd-drivers
-          git -C dd-drivers fetch --depth 1 origin pull/29/head:pr-29 2>/dev/null || true
           git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
@@ -84,7 +82,7 @@ jobs:
 
             for patch_name in \
               01-u_gralloc-always-use-ubwc-detection.patch \
-              09-tu-ir3-subgroup-half-warp.patch \
+              02-tu-lrz-reuse-dont-care-in-sysmem.patch \
               7c14092ffb50622f78f9c466d92f2a6c0fce71a7.patch \
               ec5a9a6d86133c45d3e42bd3583ba3ad9572c3a2.patch
             do
@@ -99,72 +97,10 @@ jobs:
                 echo "[NOT FOUND] $patch_name"
               fi
             done
-
-            # 1b. Apply Droid-Deck/Drivers patches (main + PR #29 A7XX+ CS/suballoc trim)
-            DD_DIR="$OLDPWD/dd-drivers/patches"
-            if git -C "$OLDPWD/dd-drivers" rev-parse --verify pr-29 >/dev/null 2>&1; then
-              mkdir -p "$OLDPWD/dd-pr29"
-              git -C "$OLDPWD/dd-drivers" archive pr-29 -- patches 2>/dev/null | tar -x -C "$OLDPWD/dd-pr29" --strip-components=1 || true
-            fi
-
-            for dd_py in \
-              "$DD_DIR/scripts/tu_serialized_retained_nir.py" \
-              "$DD_DIR/scripts/process_heap_usage.py"
-            do
-              if [ -f "$dd_py" ]; then
-                if python3 "$dd_py"; then
-                  echo "[APPLIED] dd/$(basename "$dd_py")"
-                else
-                  echo "[SKIPPED] dd/$(basename "$dd_py") (context changed or already upstream)"
-                fi
-              fi
-            done
-
-            shopt -s nullglob
-            for dd_patch in \
-              "$DD_DIR/tu/000"*.patch \
-              "$DD_DIR/nir/0001"*.patch \
-              "$DD_DIR/linux/0006-ir3-shuffle-broadcast.patch"
-            do
-              if git apply --check "$dd_patch" 2>/dev/null; then
-                git apply "$dd_patch"
-                echo "[APPLIED] dd/$(basename "$dd_patch")"
-              else
-                echo "[SKIPPED] dd/$(basename "$dd_patch") (context changed or already upstream)"
-              fi
-            done
-
-            # Apply any new A7XX+ load_state / pipeline suballoc patch/script from PR #29
-            if [ -d "$OLDPWD/dd-pr29" ]; then
-              while IFS= read -r pr_file; do
-                bname="$(basename "$pr_file")"
-                if [ -f "$DD_DIR/tu/$bname" ] || [ -f "$DD_DIR/scripts/$bname" ]; then
-                  continue
-                fi
-                case "$pr_file" in
-                  *.py)
-                    if python3 "$pr_file"; then
-                      echo "[APPLIED] dd-pr29/$bname"
-                    else
-                      echo "[SKIPPED] dd-pr29/$bname"
-                    fi
-                    ;;
-                  *.patch)
-                    if git apply --check "$pr_file" 2>/dev/null; then
-                      git apply "$pr_file"
-                      echo "[APPLIED] dd-pr29/$bname"
-                    else
-                      echo "[SKIPPED] dd-pr29/$bname"
-                    fi
-                    ;;
-                esac
-              done < <(find "$OLDPWD/dd-pr29" -type f \( -name "*load_state*" -o -name "*suballoc*" -o -name "*a7xx*" -o -name "000[4-9]*.patch" \) | sort)
-            fi
-            shopt -u nullglob
           )
 
           # 2. Isolate WinNative EXTRA_SCRIPT, bake minimal noconform/cache defaults,
-          #    strip unused Mesa subsystems, and apply ARMv8.2-A/Cortex-A720 C/C++ flags
+          #    strip unused Mesa subsystems, and apply ARMv8.2-A/Cortex-A720 + ThinLTO flags
           python3 - << 'EOF'
           import os
           import re
@@ -218,6 +154,8 @@ jobs:
               "-march=armv8.2-a+dotprod+fp16",
               "-mtune=cortex-a720",
               "-O3",
+              "-flto=thin",
+              "-fno-plt",
               "-fno-semantic-interposition",
               "-fomit-frame-pointer",
               "-fno-math-errno",
@@ -235,7 +173,8 @@ jobs:
           ):
               btxt = re.sub(pattern, r"\1" + quoted_flags + ", ", btxt)
 
-          link_flags = ", ".join(f"'{fl}'" for fl in ("-Wl,-O2", "-Wl,--gc-sections"))
+          link_list = ["-flto=thin", "-fuse-ld=lld", "-Wl,--lto-O3", "-Wl,-O2", "-Wl,--gc-sections"]
+          link_flags = ", ".join(f"'{fl}'" for fl in link_list)
           for lpattern in (
               r"(?<!-D)(\bc_link_args\s*=\s*\[)",
               r"(?<!-D)(\bcpp_link_args\s*=\s*\[)",
@@ -264,6 +203,12 @@ jobs:
           if "cpp_args" not in btxt:
               flags_str = " ".join(arch_flags)
               extra_meson.append(f"-Dcpp_args='{flags_str}'")
+          if "c_link_args" not in btxt:
+              lflags_str = " ".join(link_list)
+              extra_meson.append(f"-Dc_link_args='{lflags_str}'")
+          if "cpp_link_args" not in btxt:
+              lflags_str = " ".join(link_list)
+              extra_meson.append(f"-Dcpp_link_args='{lflags_str}'")
 
           filtered_meson = [opt for opt in extra_meson if opt.split("=")[0] not in btxt]
           if filtered_meson:
@@ -276,7 +221,8 @@ jobs:
               f.write(btxt)
 
           assert "-mtune=cortex-a720" in btxt, "Failed to inject CPU tuning flags into build_turnip.sh"
-          print("Verified ARMv8.2-A + Cortex-A720 C/C++ flags, dead-code stripping, and disabled unused Mesa subsystems.")
+          assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
+          print("Verified ARMv8.2-A + Cortex-A720 + ThinLTO C/C++ flags, dead-code stripping, and disabled unused Mesa subsystems.")
           EOF
 
       - name: Build & Collect Tuned A735 ZIP
