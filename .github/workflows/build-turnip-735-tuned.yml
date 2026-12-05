@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply v14 A735 patches (FP16 FS color out, 3d_load, nobinmerging, nocb, ir3 unroll=8, GMEM 50% bias)
+      - name: Clone repos & apply v15 A735 patches (TU_DEBUG=gmem, drop 3d_load, restore crisp mipmap, ir3_nir opt dump)
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -171,7 +171,7 @@ jobs:
                       f.write(stxt)
                   print(f"[APPLIED] Disabled robust_modes (n={n_rob}) & robustness key split (n={n_key}) in tu_shader.cc.")
 
-          # --- D. TMU Relief (tu_sampler.cc): Force Bilinear Mipmap + Disable AF ---
+          # --- D. TMU Relief (tu_sampler.cc): Disable AF only (preserve trilinear mipmap quality) ---
           samp_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_sampler.cc"
           if os.path.isfile(samp_cc):
               with open(samp_cc, "r", encoding="utf-8") as f:
@@ -181,15 +181,10 @@ jobs:
                   'unsigned aniso = 0;',
                   smtxt,
               )
-              smtxt_new, n_mip = re.subn(
-                  r'pCreateInfo->mipmapMode',
-                  'VK_SAMPLER_MIPMAP_MODE_NEAREST',
-                  smtxt_new,
-              )
-              if n_af or n_mip:
+              if n_af:
                   with open(samp_cc, "w", encoding="utf-8") as f:
                       f.write(smtxt_new)
-                  print(f"[APPLIED] Experimental TMU relief in tu_sampler.cc: aniso=0 (n={n_af}), mipmap=NEAREST (n={n_mip}).")
+                  print(f"[APPLIED] Disabled AF in tu_sampler.cc: aniso=0 (n={n_af}).")
 
           # --- E. 128KB minimum grow BO size in tu_cs_init ---
           cs_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cs.cc"
@@ -293,13 +288,21 @@ jobs:
                       if 1106 <= idx <= 1165:
                           print(f"{idx}: {line.rstrip()}")
 
-          # --- H2. Diagnostic dump: FD732 vs FD735 in freedreno_devices.py ---
+          # --- H2. Diagnostic dump: ir3_nir.c optimization loop (930-1055) ---
+          if os.path.isfile(ir3_nir):
+              print("=== ir3_nir.c opt loop (930-1055) ===")
+              with open(ir3_nir, "r", encoding="utf-8") as f:
+                  for idx, line in enumerate(f, 1):
+                      if 930 <= idx <= 1055:
+                          print(f"{idx}: {line.rstrip()}")
+
+          # --- H3. Diagnostic dump: find 732 / 730 in freedreno_devices.py ---
           with open(fd_dev, "r", encoding="utf-8") as f:
               fd_lines = f.readlines()
-          print("=== freedreno_devices.py FD732/FD735 ===")
+          print("=== freedreno_devices.py 732/730 matches ===")
           for i, ln in enumerate(fd_lines):
-              if 'name="FD732"' in ln or 'name="FD735"' in ln:
-                  for j in range(max(0, i - 2), min(len(fd_lines), i + 35)):
+              if "732" in ln or "730" in ln:
+                  for j in range(max(0, i - 2), min(len(fd_lines), i + 30)):
                       print(f"{j+1}: {fd_lines[j].rstrip()}")
 
           # --- I. Aggressive GMEM preference (50% bias) & lower small-RP threshold (< 2) in tu_autotune.cc ---
@@ -365,14 +368,14 @@ jobs:
           #include <stdlib.h>
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
-              setenv("TU_DEBUG", "noconform,hiprio,gmem_warmup,nocb,nobinmerging,3d_load", 0);
+              setenv("TU_DEBUG", "noconform,hiprio,gmem_warmup,nocb,nobinmerging,gmem", 0);
               setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 0);
-              setenv("TU_Z_LODBIAS", "150", 0);
+              setenv("TU_Z_LODBIAS", "45", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"[APPLIED] Baked noconform,hiprio,gmem_warmup,nocb,nobinmerging,3d_load + prefer_gmem + TU_Z_LODBIAS=150 into {target_cc}.")
+              print(f"[APPLIED] Baked noconform,hiprio,gmem_warmup,nocb,nobinmerging,gmem + prefer_gmem + TU_Z_LODBIAS=45 into {target_cc}.")
 
           # --- M. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector) ---
           bt_sh = "wn-drivers/build_turnip.sh"
