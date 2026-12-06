@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply v21 A735 patches (restore ir3_sched latency hiding + unroll=32)
+      - name: Clone repos & apply v22 A735 patches (full recursive diff audit of all remaining patches)
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -461,10 +461,31 @@ jobs:
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
           print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector + align-functions=32.")
 
-          # --- N. v21 Diagnostics: git diff --stat of active patches ---
+          # --- N. v22 Diagnostics: full git diff of all remaining modified files + balance script ---
           import subprocess
-          print("=== git diff --stat (active patches in mesa_ref) ===")
-          print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
+          audit_files = [
+              "src/freedreno/common/freedreno_devices.py",
+              "src/freedreno/ir3/ir3_compiler.c",
+              "src/freedreno/ir3/ir3_nir.c",
+              "src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c",
+              "src/freedreno/vulkan/00-turnip-defaults.conf",
+              "src/freedreno/vulkan/tu_autotune.cc",
+              "src/freedreno/vulkan/tu_clear_blit.cc",
+              "src/freedreno/vulkan/tu_cs.cc",
+              "src/freedreno/vulkan/tu_device.cc",
+              "src/freedreno/vulkan/tu_image.cc",
+              "src/freedreno/vulkan/tu_knl.cc",
+              "src/freedreno/vulkan/tu_knl_kgsl.cc",
+              "src/freedreno/vulkan/tu_sampler.cc",
+              "src/freedreno/vulkan/tu_shader.cc",
+          ]
+          print("=== full git diff of remaining modified files ===")
+          print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--"] + audit_files, text=True))
+          bal_py = "wn-drivers/patches/apply_balance_variant.py"
+          if os.path.isfile(bal_py):
+              print("=== wn-drivers/patches/apply_balance_variant.py ===")
+              with open(bal_py, "r", encoding="utf-8") as bf:
+                  print(bf.read())
 
           EOF
 
