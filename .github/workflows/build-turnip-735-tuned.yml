@@ -1,4 +1,4 @@
-name: Build Turnip A735 Clean-Tuned (v27)
+name: Build Turnip A735 Shader-Tuned (v28)
 
 on:
   workflow_dispatch:
@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply v27 A735 optimizations
+      - name: Clone repos & apply v28 A735 optimizations
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -56,13 +56,13 @@ jobs:
 
           (
             cd wn-drivers/mesa_ref
-            # v27: removed 32-tu-z-texfast.py to restore full anisotropic/trilinear filtering & crisp mipmaps.
-            # Remaining scripts are chip-agnostic Turnip (tu_*) optimizations active on A735:
+            # v28: restored 63-ir3-sched-prefer-lower-live.py (reduces register pressure & spills).
             for script in \
               30-tu-z-mutable.py \
               60-tu-sysmem-wfi-relax.py \
               61-tu-lrz-fs-sideeffects-no-invalidate.py \
               62-tu-draw-state-skip-identical.py \
+              63-ir3-sched-prefer-lower-live.py \
               65-tu-z-shader-cache.py \
               71-tu-lrz-no-sticky-stencil-disable.py \
               73-tu-vb-dedup.py \
@@ -96,7 +96,7 @@ jobs:
             done
           )
 
-          # 2. Apply clean v27 A735 touchpoints (removed no-op hacks, restored AF & trilinear quality)
+          # 2. Apply v28 A735 shader & memory touchpoints
           python3 - << 'EOF'
           import os
           import re
@@ -119,15 +119,89 @@ jobs:
                       f.write(ctxt_new)
                   print("[APPLIED] Raised minimum TU_CS_MODE_GROW BO size to 128KB in tu_cs.cc.")
 
-          # --- B. Verify upstream MR 44838 (KGSL zero-timeout timeline poll fix) ---
-          kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
-          if os.path.isfile(kgsl_cc):
-              with open(kgsl_cc, "r", encoding="utf-8") as f:
-                  kgsl_txt = f.read()
-              if "kgsl_poll_timestamp" in kgsl_txt:
-                  print("[OK] Upstream MR 44838 (kgsl_poll_timestamp) is present.")
+          # --- B. v28: Fragment Shader Fast-Math in ir3_finalize_nir (real DXVK FP32 corner-cutting) ---
+          nir_h = "wn-drivers/mesa_ref/src/compiler/nir/nir.h"
+          enums_h = "wn-drivers/mesa_ref/src/compiler/shader_enums.h"
+          ir3_nir_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir.c"
+          if os.path.isfile(nir_h) and os.path.isfile(ir3_nir_c):
+              with open(nir_h, "r", encoding="utf-8") as f:
+                  nh_txt = f.read()
+              eh_txt = ""
+              if os.path.isfile(enums_h):
+                  with open(enums_h, "r", encoding="utf-8") as f:
+                      eh_txt = f.read()
 
-          # --- C. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
+              has_fp_math_ctrl = "fp_math_ctrl" in nh_txt
+              has_nir_fp_exact = "nir_fp_exact" in nh_txt
+              has_nir_fp_fast_math = "nir_fp_fast_math" in nh_txt
+              has_exact_field = bool(re.search(r'\bbool\s+exact\s*;', nh_txt))
+
+              fc_lines = []
+              if "FLOAT_CONTROLS_SIGNED_ZERO_INF_NAN_PRESERVE_FP32" in eh_txt:
+                  fc_lines.append("      s->info.float_controls_execution_mode &= ~FLOAT_CONTROLS_SIGNED_ZERO_INF_NAN_PRESERVE_FP32;")
+              if "FLOAT_CONTROLS_DENORM_PRESERVE_FP32" in eh_txt:
+                  fc_lines.append("      s->info.float_controls_execution_mode &= ~FLOAT_CONTROLS_DENORM_PRESERVE_FP32;")
+              if "FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32" in eh_txt:
+                  fc_lines.append("      s->info.float_controls_execution_mode |= FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;")
+
+              alu_stmt = None
+              if has_fp_math_ctrl and has_nir_fp_fast_math:
+                  alu_stmt = "               nir_instr_as_alu(instr)->fp_math_ctrl |= nir_fp_fast_math;"
+              elif has_fp_math_ctrl and has_nir_fp_exact:
+                  alu_stmt = "               nir_instr_as_alu(instr)->fp_math_ctrl = 0;"
+              elif has_exact_field:
+                  alu_stmt = "               nir_instr_as_alu(instr)->exact = false;"
+
+              if alu_stmt:
+                  with open(ir3_nir_c, "r", encoding="utf-8") as f:
+                      ir3_txt = f.read()
+                  m_fn = re.search(r'(ir3_finalize_nir\s*\([^)]*\)\s*\{)', ir3_txt)
+                  if m_fn and "a735_fs_fast_math" not in ir3_txt:
+                      inject = (
+                          "\n   /* a735_fs_fast_math: relax strict FP32 math in fragment shaders for FMA/sat folding */\n"
+                          "   if (s->info.stage == MESA_SHADER_FRAGMENT) {\n"
+                          + ("\n".join(fc_lines) + "\n" if fc_lines else "")
+                          + "      nir_foreach_function_impl(impl, s) {\n"
+                          "         nir_foreach_block(block, impl) {\n"
+                          "            nir_foreach_instr(instr, block) {\n"
+                          "               if (instr->type == nir_instr_type_alu) {\n"
+                          + alu_stmt + "\n"
+                          "               }\n"
+                          "            }\n"
+                          "         }\n"
+                          "      }\n"
+                          "   }\n"
+                      )
+                      ir3_txt = ir3_txt[:m_fn.end()] + inject + ir3_txt[m_fn.end():]
+                      with open(ir3_nir_c, "w", encoding="utf-8") as f:
+                          f.write(ir3_txt)
+                      print(f"[APPLIED] v28 Fragment Shader Fast-Math in ir3_nir.c ({alu_stmt.strip()}).")
+                  else:
+                      print("[SKIPPED] ir3_finalize_nir anchor not found or already patched.")
+
+          # --- C. v28: UBO range coalescing (gap <= 64 bytes) in ir3_nir_analyze_ubo_ranges.c ---
+          ubo_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c"
+          if os.path.isfile(ubo_c):
+              with open(ubo_c, "r", encoding="utf-8") as f:
+                  ubo_txt = f.read()
+              old_cond = "if (a->start > b->end || a->end < b->start)"
+              new_cond = (
+                  "uint32_t _gap = 0;\n"
+                  "      if (a->end < b->start)\n"
+                  "         _gap = b->start - a->end;\n"
+                  "      else if (b->end < a->start)\n"
+                  "         _gap = a->start - b->end;\n"
+                  "      if (_gap > 64)"
+              )
+              if old_cond in ubo_txt and "_gap" not in ubo_txt:
+                  ubo_txt = ubo_txt.replace(old_cond, new_cond, 1)
+                  with open(ubo_c, "w", encoding="utf-8") as f:
+                      f.write(ubo_txt)
+                  print("[APPLIED] v28 UBO range coalescing (64-byte gap) in ir3_nir_analyze_ubo_ranges.c.")
+              else:
+                  print("[SKIPPED] UBO merge_neighbors anchor not found or already patched.")
+
+          # --- D. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
           wn_sh = "wn-drivers/build_wn_turnip.sh"
           with open(wn_sh, "r", encoding="utf-8") as f:
               txt = f.read()
@@ -144,7 +218,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- D. v27: Bake TU_DEBUG=hiprio + TU_AUTOTUNE_ALGO=prefer_gmem + 2G cache ---
+          # --- E. Bake TU_DEBUG=hiprio + TU_AUTOTUNE_ALGO=prefer_gmem + 2G cache ---
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -169,9 +243,9 @@ jobs:
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"[APPLIED] v27 Baked TU_DEBUG=hiprio + TU_AUTOTUNE_ALGO=prefer_gmem + 2G cache into {target_cc}.")
+              print(f"[APPLIED] v28 Baked TU_DEBUG=hiprio + TU_AUTOTUNE_ALGO=prefer_gmem + 2G cache into {target_cc}.")
 
-          # --- E. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector) ---
+          # --- F. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector) ---
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
@@ -260,8 +334,8 @@ jobs:
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
           print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector + align-functions=32.")
 
-          # --- F. v27 Diagnostics: git diff --stat ---
-          print("=== git diff --stat (v27 active patches) ===")
+          # --- G. v28 Diagnostics: git diff --stat ---
+          print("=== git diff --stat (v28 active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
           EOF
 
@@ -271,7 +345,7 @@ jobs:
           cd wn-drivers
           export MESA_LOCAL_SRC="$PWD/mesa_ref"
           export BUILD_VARIANTS="b"
-          export BUILD_VERSION="A735-tuned-v27"
+          export BUILD_VERSION="A735-tuned-v28"
           bash build_wn_turnip.sh
 
           cd ..
@@ -287,5 +361,5 @@ jobs:
       - name: Upload Adrenotools A735 Tuned ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Turnip-A735-Tuned-v27
+          name: Turnip-A735-Tuned-v28
           path: out/*.zip
