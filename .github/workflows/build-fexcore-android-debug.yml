@@ -4,7 +4,8 @@ name: Build FEXCore Universal ARM64 (Android Bionic Debug/Profiling)
 # в формате .wcp для Android Bionic (Winlator / Proton ARM64EC).
 # - Базовый таргет -march=armv8-a (динамическое определение LSE, FlagM, SVE в рантайме)
 # - Сохранение отладочных символов (-gline-tables-only, -fno-omit-frame-pointer, без strip) для simpleperf
-# - Поддержка внутренней статистики/логирования JIT и автоматического применения патчей (patches/*.patch)
+# - Логирование FEX в stderr (автоматически попадает в "Enable Box64 logs" в Winlator) + ProfileStats/JIT-символы
+# - Автоматическое применение патчей (patches/*.patch)
 
 on:
   workflow_dispatch:
@@ -32,7 +33,7 @@ on:
         type: boolean
         default: true
       enable_fex_logging:
-        description: 'Включить логирование JIT и ProfileStats/Telemetry FEXCore'
+        description: 'Включить полное логирование FEX в stderr + ProfileStats + Telemetry'
         type: boolean
         default: true
       create_release:
@@ -127,7 +128,7 @@ jobs:
             echo "No custom patches found in patches/"
           fi
 
-      - name: Patch Config.json.in (Universal ARM64 + JIT stats & logging)
+      - name: Patch Config.json.in (Universal ARM64 + full stderr logging & JIT stats)
         run: |
           set -euo pipefail
           python3 - << 'PY'
@@ -178,11 +179,11 @@ jobs:
               set_default("Hacks", "TSOEnabled", "true")
               set_default("Hacks", "SMCChecks", "FEXCore::Config::CONFIG_SMC_MTRACK")
 
-          # --- 3. Логирование, статистика JIT и символы для профайлера ---
+          # --- 3. Полное логирование в stderr (попадает в Winlator "Box64 logs") + статистика JIT ---
           if log_enabled:
               set_default("Logging", "SilentLog", "false")
-              set_default("Logging", "OutputLog", "/storage/emulated/0/Download/fexcore.log")
-              set_default("Logging", "TelemetryDirectory", "/storage/emulated/0/Download/fex_telemetry")
+              set_default("Logging", "OutputLog", "stderr")
+              set_default("Logging", "TelemetryDirectory", "Z:\\tmp")
               set_default("Logging", "ProfileStats", "true")
               set_default("Debug", "DisableTelemetry", "false")
           else:
@@ -193,6 +194,7 @@ jobs:
           if debug_sym:
               set_default("Debug", "BlockJITNaming", "true")
               set_default("Debug", "LibraryJITNaming", "true")
+              set_default("Debug", "GlobalJITNaming", "true")
 
           cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
           print("Config.json.in updated successfully.")
@@ -420,7 +422,7 @@ jobs:
             - **Таргет**: `-march=armv8-a` (динамическое определение LSE/FlagM/SVE)
             - **Профиль**: `${{ env.PERF_PROFILE }}`
             - **Символы (`simpleperf`)**: `${{ env.DEBUG_SYM }}` (`-gline-tables-only -fno-omit-frame-pointer`, без `strip`)
-            - **Логирование / ProfileStats**: `${{ env.LOG_ENABLED }}` (`/storage/emulated/0/Download/fexcore.log`)
+            - **Логирование / ProfileStats**: `${{ env.LOG_ENABLED }}` (`stderr` → лог Winlator, телеметрия в `Z:\tmp`)
             - **UnixLib**: `${{ env.LIBC }}` (`HAS_UNIXLIB=${{ env.HAS_UNIXLIB }}`)
           files: out/*.wcp
         env:
