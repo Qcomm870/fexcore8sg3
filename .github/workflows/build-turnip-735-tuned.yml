@@ -1,4 +1,4 @@
-name: Build Turnip A735 Shader-Tuned (v31)
+name: Build Turnip A735 Shader-Tuned (v32)
 
 on:
   workflow_dispatch:
@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply v31 A735 optimizations
+      - name: Clone repos & apply v32 A735 optimizations
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -80,10 +80,9 @@ jobs:
               fi
             done
 
+            # v32: Removed 7c14092f and ec5a9a6d (they disabled ir3 texture prefetching and cost -3 FPS on A735).
             for patch_name in \
-              01-u_gralloc-always-use-ubwc-detection.patch \
-              7c14092ffb50622f78f9c466d92f2a6c0fce71a7.patch \
-              ec5a9a6d86133c45d3e42bd3583ba3ad9572c3a2.patch
+              01-u_gralloc-always-use-ubwc-detection.patch
             do
               if [ -n "${VMAP[$patch_name]:-}" ]; then
                 if git apply --check "${VMAP[$patch_name]}" 2>/dev/null; then
@@ -98,7 +97,7 @@ jobs:
             done
           )
 
-          # 2. Apply v31 A735 hardware, shader & memory touchpoints
+          # 2. Apply v32 A735 hardware, shader & memory touchpoints
           python3 - << 'EOF'
           import os
           import re
@@ -121,8 +120,7 @@ jobs:
                       f.write(ctxt_new)
                   print("[APPLIED] Raised minimum TU_CS_MODE_GROW BO size to 128KB in tu_cs.cc.")
 
-          # --- B. v31: Patch FD735 GPUProps directly in freedreno_devices.py ---
-          # In Mesa main, FD735 uses [a7xx_base, a7xx_gen2, GPUProps(enable_tp_ubwc_flag_hint = True)]
+          # --- B. v32: Patch FD735 GPUProps directly in freedreno_devices.py (with ubwc_all_formats_compatible) ---
           dev_py = "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"
           if os.path.isfile(dev_py):
               with open(dev_py, "r", encoding="utf-8") as f:
@@ -144,19 +142,20 @@ jobs:
                           "has_gmem_vpc_attr_buf = True, "
                           "sysmem_vpc_attr_buf_size = 0x20000, "
                           "gmem_vpc_attr_buf_size = 0xc000, "
-                          "has_generic_clear = True"
+                          "has_generic_clear = True, "
+                          "ubwc_all_formats_compatible = True"
                       )
                       dtxt_new = dtxt[:m_fd735.start(2)] + extra + dtxt[m_fd735.end(2):]
                       compile(dtxt_new, dev_py, "exec")
                       with open(dev_py, "w", encoding="utf-8") as f:
                           f.write(dtxt_new)
-                      print("[APPLIED] v31 Enabled preamble/VPC/generic_clear props directly on FD735 in freedreno_devices.py.")
+                      print("[APPLIED] v32 Enabled preamble/VPC/generic_clear/ubwc_all_formats props on FD735 in freedreno_devices.py.")
                   else:
                       print("[SKIPPED] FD735 already has preamble/VPC props.")
               else:
                   print("[WARN] FD735 GPUProps block not matched in freedreno_devices.py!")
 
-          # --- C. v30/v31: Cap max_unroll_iterations to 16 in ir3_compiler.c ---
+          # --- C. Cap max_unroll_iterations to 16 in ir3_compiler.c ---
           comp_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_compiler.c"
           if os.path.isfile(comp_c):
               with open(comp_c, "r", encoding="utf-8") as f:
@@ -171,19 +170,16 @@ jobs:
                       f.write(cmtxt_new)
                   print(f"[APPLIED] Capped max_unroll_iterations = 16 ({n_unroll} place(s)) in ir3_compiler.c.")
 
-          # --- D. v31: Cap maxAnisotropy to 4.0f in tu_sampler.cc (robust match + diagnostics) ---
+          # --- D. Cap maxAnisotropy to 4.0f in tu_sampler.cc ---
           samp_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_sampler.cc"
           if os.path.isfile(samp_cc):
               with open(samp_cc, "r", encoding="utf-8") as f:
                   stxt = f.read()
-              n_af = 0
-              # Pattern 1: direct pCreateInfo->maxAnisotropy usage
               stxt_new, n_af = re.subn(
                   r'pCreateInfo->anisotropyEnable\s*\?\s*pCreateInfo->maxAnisotropy\s*:\s*1\.0f',
                   r'pCreateInfo->anisotropyEnable ? MIN2(pCreateInfo->maxAnisotropy, 4.0f) : 1.0f',
                   stxt,
               )
-              # Pattern 2: any other pCreateInfo->maxAnisotropy reference (e.g. clamp / assignment)
               if n_af == 0:
                   stxt_new, n_af = re.subn(
                       r'(?<!MIN2\()\bpCreateInfo->maxAnisotropy\b',
@@ -193,13 +189,9 @@ jobs:
               if n_af:
                   with open(samp_cc, "w", encoding="utf-8") as f:
                       f.write(stxt_new)
-                  print(f"[APPLIED] v31 Capped maxAnisotropy to 4.0f ({n_af} place(s)) in tu_sampler.cc.")
-              else:
-                  # Print context around anisotropy for next iteration if needed
-                  aniso_lines = [f"{i+1}: {line}" for i, line in enumerate(stxt.splitlines()) if "aniso" in line.lower()]
-                  print("[SKIPPED] maxAnisotropy not matched in tu_sampler.cc. Lines with 'aniso':", aniso_lines[:10])
+                  print(f"[APPLIED] Capped maxAnisotropy to 4.0f ({n_af} place(s)) in tu_sampler.cc.")
 
-          # --- E. v28/v31: Fragment Shader Fast-Math in ir3_finalize_nir ---
+          # --- E. Fragment Shader Fast-Math in ir3_finalize_nir ---
           nir_h = "wn-drivers/mesa_ref/src/compiler/nir/nir.h"
           enums_h = "wn-drivers/mesa_ref/src/compiler/shader_enums.h"
           ir3_nir_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir.c"
@@ -257,7 +249,7 @@ jobs:
                           f.write(ir3_txt)
                       print(f"[APPLIED] Fragment Shader Fast-Math in ir3_nir.c ({alu_stmt.strip()}).")
 
-          # --- F. v28/v31: UBO range coalescing (gap <= 64 bytes) ---
+          # --- F. UBO range coalescing (gap <= 64 bytes) ---
           ubo_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c"
           if os.path.isfile(ubo_c):
               with open(ubo_c, "r", encoding="utf-8") as f:
@@ -410,8 +402,8 @@ jobs:
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
           print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector + align-functions=32.")
 
-          # --- J. v31 Diagnostics: git diff --stat ---
-          print("=== git diff --stat (v31 active patches) ===")
+          # --- J. v32 Diagnostics: git diff --stat ---
+          print("=== git diff --stat (v32 active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
           EOF
 
@@ -421,7 +413,7 @@ jobs:
           cd wn-drivers
           export MESA_LOCAL_SRC="$PWD/mesa_ref"
           export BUILD_VARIANTS="b"
-          export BUILD_VERSION="A735-tuned-v31"
+          export BUILD_VERSION="A735-tuned-v32"
           bash build_wn_turnip.sh
 
           cd ..
@@ -437,5 +429,5 @@ jobs:
       - name: Upload Adrenotools A735 Tuned ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Turnip-A735-Tuned-v31
+          name: Turnip-A735-Tuned-v32
           path: out/*.zip
