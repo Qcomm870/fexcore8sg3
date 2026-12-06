@@ -1,4 +1,4 @@
-name: Build Turnip A735 Shader-Tuned (v32)
+name: Build Turnip A735 Shader-Tuned (v33)
 
 on:
   workflow_dispatch:
@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply v32 A735 optimizations
+      - name: Clone repos & apply v33 A735 optimizations
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -80,7 +80,6 @@ jobs:
               fi
             done
 
-            # v32: Removed 7c14092f and ec5a9a6d (they disabled ir3 texture prefetching and cost -3 FPS on A735).
             for patch_name in \
               01-u_gralloc-always-use-ubwc-detection.patch
             do
@@ -97,7 +96,7 @@ jobs:
             done
           )
 
-          # 2. Apply v32 A735 hardware, shader & memory touchpoints
+          # 2. Apply v33 A735 hardware, shader & memory touchpoints
           python3 - << 'EOF'
           import os
           import re
@@ -120,7 +119,7 @@ jobs:
                       f.write(ctxt_new)
                   print("[APPLIED] Raised minimum TU_CS_MODE_GROW BO size to 128KB in tu_cs.cc.")
 
-          # --- B. v32: Patch FD735 GPUProps directly in freedreno_devices.py (with ubwc_all_formats_compatible) ---
+          # --- B. Patch FD735 GPUProps directly in freedreno_devices.py ---
           dev_py = "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"
           if os.path.isfile(dev_py):
               with open(dev_py, "r", encoding="utf-8") as f:
@@ -149,11 +148,7 @@ jobs:
                       compile(dtxt_new, dev_py, "exec")
                       with open(dev_py, "w", encoding="utf-8") as f:
                           f.write(dtxt_new)
-                      print("[APPLIED] v32 Enabled preamble/VPC/generic_clear/ubwc_all_formats props on FD735 in freedreno_devices.py.")
-                  else:
-                      print("[SKIPPED] FD735 already has preamble/VPC props.")
-              else:
-                  print("[WARN] FD735 GPUProps block not matched in freedreno_devices.py!")
+                      print("[APPLIED] Enabled preamble/VPC/generic_clear/ubwc_all_formats props on FD735 in freedreno_devices.py.")
 
           # --- C. Cap max_unroll_iterations to 16 in ir3_compiler.c ---
           comp_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_compiler.c"
@@ -170,26 +165,26 @@ jobs:
                       f.write(cmtxt_new)
                   print(f"[APPLIED] Capped max_unroll_iterations = 16 ({n_unroll} place(s)) in ir3_compiler.c.")
 
-          # --- D. Cap maxAnisotropy to 4.0f in tu_sampler.cc ---
+          # --- D. v33: Cap maxAnisotropy to 2.0f in tu_sampler.cc (cuts DDR AF bandwidth in sysmem while keeping AF) ---
           samp_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_sampler.cc"
           if os.path.isfile(samp_cc):
               with open(samp_cc, "r", encoding="utf-8") as f:
                   stxt = f.read()
               stxt_new, n_af = re.subn(
                   r'pCreateInfo->anisotropyEnable\s*\?\s*pCreateInfo->maxAnisotropy\s*:\s*1\.0f',
-                  r'pCreateInfo->anisotropyEnable ? MIN2(pCreateInfo->maxAnisotropy, 4.0f) : 1.0f',
+                  r'pCreateInfo->anisotropyEnable ? MIN2(pCreateInfo->maxAnisotropy, 2.0f) : 1.0f',
                   stxt,
               )
               if n_af == 0:
                   stxt_new, n_af = re.subn(
                       r'(?<!MIN2\()\bpCreateInfo->maxAnisotropy\b',
-                      r'MIN2(pCreateInfo->maxAnisotropy, 4.0f)',
+                      r'MIN2(pCreateInfo->maxAnisotropy, 2.0f)',
                       stxt,
                   )
               if n_af:
                   with open(samp_cc, "w", encoding="utf-8") as f:
                       f.write(stxt_new)
-                  print(f"[APPLIED] Capped maxAnisotropy to 4.0f ({n_af} place(s)) in tu_sampler.cc.")
+                  print(f"[APPLIED] v33 Capped maxAnisotropy to 2.0f ({n_af} place(s)) in tu_sampler.cc.")
 
           # --- E. Fragment Shader Fast-Math in ir3_finalize_nir ---
           nir_h = "wn-drivers/mesa_ref/src/compiler/nir/nir.h"
@@ -286,7 +281,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- H. Bake TU_DEBUG=hiprio + TU_AUTOTUNE_ALGO=prefer_gmem + 2G cache ---
+          # --- H. v33: Bake TU_DEBUG=hiprio,sysmem + 2G cache (activates 31-lrz-rescue & 60-sysmem-wfi-relax) ---
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -304,14 +299,13 @@ jobs:
           #include <stdlib.h>
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
-              setenv("TU_DEBUG", "hiprio", 0);
-              setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 0);
+              setenv("TU_DEBUG", "hiprio,sysmem", 0);
               setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"[APPLIED] Baked TU_DEBUG=hiprio + TU_AUTOTUNE_ALGO=prefer_gmem + 2G cache into {target_cc}.")
+              print(f"[APPLIED] v33 Baked TU_DEBUG=hiprio,sysmem + 2G cache into {target_cc}.")
 
           # --- I. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector) ---
           bt_sh = "wn-drivers/build_turnip.sh"
@@ -402,8 +396,8 @@ jobs:
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
           print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector + align-functions=32.")
 
-          # --- J. v32 Diagnostics: git diff --stat ---
-          print("=== git diff --stat (v32 active patches) ===")
+          # --- J. v33 Diagnostics: git diff --stat ---
+          print("=== git diff --stat (v33 active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
           EOF
 
@@ -413,7 +407,7 @@ jobs:
           cd wn-drivers
           export MESA_LOCAL_SRC="$PWD/mesa_ref"
           export BUILD_VARIANTS="b"
-          export BUILD_VERSION="A735-tuned-v32"
+          export BUILD_VERSION="A735-tuned-v33"
           bash build_wn_turnip.sh
 
           cd ..
@@ -429,5 +423,5 @@ jobs:
       - name: Upload Adrenotools A735 Tuned ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Turnip-A735-Tuned-v32
+          name: Turnip-A735-Tuned-v33
           path: out/*.zip
