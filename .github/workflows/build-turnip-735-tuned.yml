@@ -1,4 +1,4 @@
-name: Build Turnip A735 Fine-Tuned (v25)
+name: Build Turnip A735 Fine-Tuned (v26)
 
 on:
   workflow_dispatch:
@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply v25 A735 optimizations
+      - name: Clone repos & apply v26 A735 optimizations
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -56,7 +56,7 @@ jobs:
 
           (
             cd wn-drivers/mesa_ref
-            # v25: removed 31-tu-z-lrz-rescue.py (needs sysmem), 70-tu-skip-rast-order-barriers.py, 72-tu-rast-order-prim-mode.py
+            # v26: includes 74-tu-cached-coherent-staging.py for CPU->GPU staging buffer throughput
             for script in \
               30-tu-z-mutable.py \
               32-tu-z-texfast.py \
@@ -66,6 +66,7 @@ jobs:
               65-tu-z-shader-cache.py \
               71-tu-lrz-no-sticky-stencil-disable.py \
               73-tu-vb-dedup.py \
+              74-tu-cached-coherent-staging.py \
               75-tu-sample-shading-gate.py
             do
               if [ -n "${VMAP[$script]:-}" ]; then
@@ -95,13 +96,13 @@ jobs:
             done
           )
 
-          # 2. Apply v25 A735 touchpoints (keep Concurrent Binning, Bin Merging, and balanced autotune)
+          # 2. Apply v26 A735 touchpoints (restore nocb + prefer_gmem, add PC_MODE_CNTL=0x00001f1f)
           python3 - << 'EOF'
           import os
           import re
           import subprocess
 
-          # --- A. Ensure FD735 recognizes 0x07030501 + highest_bank_bit=16 in freedreno_devices.py ---
+          # --- A. FD735 in freedreno_devices.py: 0x07030501 + highest_bank_bit=16 + PC_MODE_CNTL=0x00001f1f ---
           fd_dev = "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"
           with open(fd_dev, "r", encoding="utf-8") as f:
               dtxt = f.read()
@@ -138,6 +139,19 @@ jobs:
               )
               fd_changed = True
               print("[APPLIED] Added highest_bank_bit = 16 to FD735 in freedreno_devices.py.")
+
+          m_pc = re.search(
+              r'(name="FD735".*?PC_MODE_CNTL\s*=\s*)(0x0*1f)\b',
+              dtxt,
+              flags=re.DOTALL,
+          )
+          if m_pc:
+              dtxt = dtxt[:m_pc.start(2)] + "0x00001f1f" + dtxt[m_pc.end(2):]
+              fd_changed = True
+              print("[APPLIED] Updated FD735 PC_MODE_CNTL to 0x00001f1f (Mesa #15411 / MR !41451).")
+          else:
+              print("[INFO] FD735 PC_MODE_CNTL already updated or pattern differed.")
+
           if fd_changed:
               with open(fd_dev, "w", encoding="utf-8") as f:
                   f.write(dtxt)
@@ -286,7 +300,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- L. v25: Bake noconform,hiprio + LOD +1.50 + 2G cache (NO nocb/nobinmerging/gmem_warmup/prefer_gmem) ---
+          # --- L. v26: Bake noconform,hiprio,nocb + TU_AUTOTUNE_ALGO=prefer_gmem + LOD +1.50 + 2G cache ---
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -304,14 +318,15 @@ jobs:
           #include <stdlib.h>
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
-              setenv("TU_DEBUG", "noconform,hiprio", 0);
+              setenv("TU_DEBUG", "noconform,hiprio,nocb", 0);
+              setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 0);
               setenv("TU_Z_LODBIAS", "45", 0);
               setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"[APPLIED] v25 Baked TU_DEBUG=noconform,hiprio + TU_Z_LODBIAS=45 + 2G cache into {target_cc}.")
+              print(f"[APPLIED] v26 Baked TU_DEBUG=noconform,hiprio,nocb + TU_AUTOTUNE_ALGO=prefer_gmem + TU_Z_LODBIAS=45 + 2G cache into {target_cc}.")
 
           # --- M. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector) ---
           bt_sh = "wn-drivers/build_turnip.sh"
@@ -403,12 +418,12 @@ jobs:
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
           print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector + align-functions=32.")
 
-          # --- N. v25 Diagnostics: git diff --stat + FD732/FD735 device info ---
-          print("=== git diff --stat (v25 active patches) ===")
+          # --- N. v26 Diagnostics: git diff --stat + FD735 device info ---
+          print("=== git diff --stat (v26 active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
           with open(fd_dev, "r", encoding="utf-8") as f:
               for idx, line in enumerate(f, 1):
-                  if "FD732" in line or "FD735" in line:
+                  if "FD735" in line or "PC_MODE_CNTL" in line:
                       print(f"freedreno_devices.py:{idx}: {line.rstrip()}")
           EOF
 
@@ -418,7 +433,7 @@ jobs:
           cd wn-drivers
           export MESA_LOCAL_SRC="$PWD/mesa_ref"
           export BUILD_VARIANTS="b"
-          export BUILD_VERSION="A735-tuned-v25"
+          export BUILD_VERSION="A735-tuned-v26"
           bash build_wn_turnip.sh
 
           cd ..
@@ -434,5 +449,5 @@ jobs:
       - name: Upload Adrenotools A735 Tuned ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Turnip-A735-Tuned-v25
+          name: Turnip-A735-Tuned-v26
           path: out/*.zip
