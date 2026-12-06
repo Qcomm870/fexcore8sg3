@@ -1,4 +1,4 @@
-name: Build Turnip A735 Shader-Tuned (v28)
+name: Build Turnip A735 Shader-Tuned (v29)
 
 on:
   workflow_dispatch:
@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply v28 A735 optimizations
+      - name: Clone repos & apply v29 A735 optimizations
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -56,7 +56,6 @@ jobs:
 
           (
             cd wn-drivers/mesa_ref
-            # v28: restored 63-ir3-sched-prefer-lower-live.py (reduces register pressure & spills).
             for script in \
               30-tu-z-mutable.py \
               60-tu-sysmem-wfi-relax.py \
@@ -96,7 +95,7 @@ jobs:
             done
           )
 
-          # 2. Apply v28 A735 shader & memory touchpoints
+          # 2. Apply v29 A735 hardware, shader & memory touchpoints
           python3 - << 'EOF'
           import os
           import re
@@ -119,7 +118,30 @@ jobs:
                       f.write(ctxt_new)
                   print("[APPLIED] Raised minimum TU_CS_MODE_GROW BO size to 128KB in tu_cs.cc.")
 
-          # --- B. v28: Fragment Shader Fast-Math in ir3_finalize_nir (real DXVK FP32 corner-cutting) ---
+          # --- B. v29: Enable a7xx_750 hardware preamble/VPC/UBWC props on a7xx_735 ---
+          dev_py = "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"
+          if os.path.isfile(dev_py):
+              with open(dev_py, "r", encoding="utf-8") as f:
+                  dtxt = f.read()
+              m_735 = re.search(r'(a7xx_735\s*=\s*A7XXProps\s*\(\n)', dtxt)
+              if m_735 and "load_shader_consts_via_preamble" not in dtxt[m_735.start():m_735.start() + 450]:
+                  extra_props = (
+                      "    load_inline_uniforms_via_preamble_ldgk = True,\n"
+                      "    load_shader_consts_via_preamble = True,\n"
+                      "    has_gmem_vpc_attr_buf = True,\n"
+                      "    sysmem_vpc_attr_buf_size = 0x20000,\n"
+                      "    gmem_vpc_attr_buf_size = 0xc000,\n"
+                      "    ubwc_all_formats_compatible = True,\n"
+                  )
+                  dtxt_new = dtxt[:m_735.end()] + extra_props + dtxt[m_735.end():]
+                  compile(dtxt_new, dev_py, "exec")
+                  with open(dev_py, "w", encoding="utf-8") as f:
+                      f.write(dtxt_new)
+                  print("[APPLIED] v29 Enabled a7xx_750 preamble/VPC/UBWC props on a7xx_735 in freedreno_devices.py.")
+              else:
+                  print("[SKIPPED] a7xx_735 block not found or already patched.")
+
+          # --- C. v28/v29: Fragment Shader Fast-Math in ir3_finalize_nir ---
           nir_h = "wn-drivers/mesa_ref/src/compiler/nir/nir.h"
           enums_h = "wn-drivers/mesa_ref/src/compiler/shader_enums.h"
           ir3_nir_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir.c"
@@ -175,11 +197,9 @@ jobs:
                       ir3_txt = ir3_txt[:m_fn.end()] + inject + ir3_txt[m_fn.end():]
                       with open(ir3_nir_c, "w", encoding="utf-8") as f:
                           f.write(ir3_txt)
-                      print(f"[APPLIED] v28 Fragment Shader Fast-Math in ir3_nir.c ({alu_stmt.strip()}).")
-                  else:
-                      print("[SKIPPED] ir3_finalize_nir anchor not found or already patched.")
+                      print(f"[APPLIED] Fragment Shader Fast-Math in ir3_nir.c ({alu_stmt.strip()}).")
 
-          # --- C. v28: UBO range coalescing (gap <= 64 bytes) in ir3_nir_analyze_ubo_ranges.c ---
+          # --- D. v28/v29: UBO range coalescing (gap <= 64 bytes) ---
           ubo_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c"
           if os.path.isfile(ubo_c):
               with open(ubo_c, "r", encoding="utf-8") as f:
@@ -197,11 +217,9 @@ jobs:
                   ubo_txt = ubo_txt.replace(old_cond, new_cond, 1)
                   with open(ubo_c, "w", encoding="utf-8") as f:
                       f.write(ubo_txt)
-                  print("[APPLIED] v28 UBO range coalescing (64-byte gap) in ir3_nir_analyze_ubo_ranges.c.")
-              else:
-                  print("[SKIPPED] UBO merge_neighbors anchor not found or already patched.")
+                  print("[APPLIED] UBO range coalescing (64-byte gap) in ir3_nir_analyze_ubo_ranges.c.")
 
-          # --- D. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
+          # --- E. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
           wn_sh = "wn-drivers/build_wn_turnip.sh"
           with open(wn_sh, "r", encoding="utf-8") as f:
               txt = f.read()
@@ -218,7 +236,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- E. Bake TU_DEBUG=hiprio + TU_AUTOTUNE_ALGO=prefer_gmem + 2G cache ---
+          # --- F. Bake TU_DEBUG=hiprio + TU_AUTOTUNE_ALGO=prefer_gmem + 2G cache ---
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -243,9 +261,9 @@ jobs:
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"[APPLIED] v28 Baked TU_DEBUG=hiprio + TU_AUTOTUNE_ALGO=prefer_gmem + 2G cache into {target_cc}.")
+              print(f"[APPLIED] v29 Baked TU_DEBUG=hiprio + TU_AUTOTUNE_ALGO=prefer_gmem + 2G cache into {target_cc}.")
 
-          # --- F. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector) ---
+          # --- G. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector) ---
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
@@ -334,8 +352,8 @@ jobs:
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
           print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector + align-functions=32.")
 
-          # --- G. v28 Diagnostics: git diff --stat ---
-          print("=== git diff --stat (v28 active patches) ===")
+          # --- H. v29 Diagnostics: git diff --stat ---
+          print("=== git diff --stat (v29 active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
           EOF
 
@@ -345,7 +363,7 @@ jobs:
           cd wn-drivers
           export MESA_LOCAL_SRC="$PWD/mesa_ref"
           export BUILD_VARIANTS="b"
-          export BUILD_VERSION="A735-tuned-v28"
+          export BUILD_VERSION="A735-tuned-v29"
           bash build_wn_turnip.sh
 
           cd ..
@@ -361,5 +379,5 @@ jobs:
       - name: Upload Adrenotools A735 Tuned ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Turnip-A735-Tuned-v28
+          name: Turnip-A735-Tuned-v29
           path: out/*.zip
