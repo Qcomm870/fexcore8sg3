@@ -1,0 +1,427 @@
+name: Build FEXCore Universal ARM64 (Android Bionic Debug/Profiling)
+
+# GitHub Actions workflow для универсальной сборки FEXCore (ARM64EC + WOW64 + UnixLib .so)
+# в формате .wcp для Android Bionic (Winlator / Proton ARM64EC).
+# - Базовый таргет -march=armv8-a (динамическое определение LSE, FlagM, SVE в рантайме)
+# - Сохранение отладочных символов (-gline-tables-only, -fno-omit-frame-pointer, без strip) для simpleperf
+# - Поддержка внутренней статистики/логирования JIT и автоматического применения патчей (patches/*.patch)
+
+on:
+  workflow_dispatch:
+    inputs:
+      fex_ref:
+        description: 'Тег, ветка или коммит FEX-Emu (например FEX-2611.1 или main)'
+        required: false
+        default: 'FEX-2611.1'
+      unixlib_libc:
+        description: 'Тип libc для unixlib (.so): bionic для Android/Winlator, glibc для Linux Proton'
+        type: choice
+        options:
+          - bionic
+          - glibc
+        default: 'bionic'
+      perf_profile:
+        description: 'Профиль: max_fps (TSO off + SMC none) или balanced (TSO on + SMC mtrack)'
+        type: choice
+        options:
+          - max_fps
+          - balanced
+        default: 'balanced'
+      enable_debug_symbols:
+        description: 'Сохранять символы (-gline-tables-only, -fno-omit-frame-pointer, без strip) для simpleperf'
+        type: boolean
+        default: true
+      enable_fex_logging:
+        description: 'Включить логирование JIT и ProfileStats/Telemetry FEXCore'
+        type: boolean
+        default: true
+      create_release:
+        description: 'Опубликовать готовый .wcp в GitHub Releases'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-fexcore:
+    name: Build FEXCore Universal (${{ github.event.inputs.perf_profile || 'balanced' }} / sym=${{ github.event.inputs.enable_debug_symbols || 'true' }} / log=${{ github.event.inputs.enable_fex_logging || 'true' }})
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout workflow repository (for patches/*.patch)
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl wget git jq zip unzip tar xz-utils zstd file \
+            build-essential cmake ninja-build python3 pkg-config \
+            g++-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Setup llvm-mingw (ARM64EC + AArch64 PE toolchain)
+        run: |
+          set -euo pipefail
+          LLVM_MINGW_TAG="20251104"
+          TOOLCHAIN_DIR="/opt/llvm-mingw"
+          wget -q "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/llvm-mingw-${LLVM_MINGW_TAG}-ucrt-ubuntu-22.04-x86_64.tar.xz" -O llvm-mingw.tar.xz
+          sudo rm -rf "$TOOLCHAIN_DIR"
+          sudo mkdir -p "$TOOLCHAIN_DIR"
+          sudo tar -C "$TOOLCHAIN_DIR" --strip-components=1 -xJf llvm-mingw.tar.xz
+          rm -f llvm-mingw.tar.xz
+          echo "$TOOLCHAIN_DIR/bin" >> "$GITHUB_PATH"
+
+      - name: Clone FEX-Emu
+        run: |
+          set -euo pipefail
+          REF="${{ github.event.inputs.fex_ref || 'FEX-2611.1' }}"
+          rm -rf source
+          git clone --depth 1 --branch "$REF" --recurse-submodules --shallow-submodules \
+            https://github.com/FEX-Emu/FEX.git source || {
+              git clone --recurse-submodules https://github.com/FEX-Emu/FEX.git source
+              git -C source checkout "$REF"
+              git -C source submodule update --init --recursive
+            }
+
+          COMMIT_FULL=$(git -C source rev-parse HEAD)
+          COMMIT_SHORT=$(git -C source rev-parse --short HEAD)
+          VER_CLEAN="${REF#FEX-}"
+          LIBC="${{ github.event.inputs.unixlib_libc || 'bionic' }}"
+          PROFILE="${{ github.event.inputs.perf_profile || 'balanced' }}"
+          DEBUG_SYM="${{ github.event.inputs.enable_debug_symbols || 'true' }}"
+          LOG_ENABLED="${{ github.event.inputs.enable_fex_logging || 'true' }}"
+
+          SYM_TAG=$([ "$DEBUG_SYM" = "true" ] && echo "sym" || echo "stripped")
+          LOG_TAG=$([ "$LOG_ENABLED" = "true" ] && echo "log" || echo "nolog")
+          PKG_NAME="FEXCore-${VER_CLEAN}-univ-arm64-${PROFILE}-${SYM_TAG}-${LOG_TAG}-unix-${LIBC}"
+
+          {
+            echo "FEX_REF=${REF}"
+            echo "VER_CLEAN=${VER_CLEAN}"
+            echo "COMMIT_FULL=${COMMIT_FULL}"
+            echo "COMMIT_SHORT=${COMMIT_SHORT}"
+            echo "PKG_NAME=${PKG_NAME}"
+            echo "LIBC=${LIBC}"
+            echo "PERF_PROFILE=${PROFILE}"
+            echo "DEBUG_SYM=${DEBUG_SYM}"
+            echo "LOG_ENABLED=${LOG_ENABLED}"
+          } >> "$GITHUB_ENV"
+
+          if grep -q 'set(GIT_DESCRIBE_STRING "FEX-${OVERRIDE_VERSION}")' source/CMakeLists.txt; then
+            echo "FEX_OVERRIDE=-DOVERRIDE_VERSION=${VER_CLEAN}" >> "$GITHUB_ENV"
+          else
+            echo "FEX_OVERRIDE=-DOVERRIDE_VERSION=FEX-${VER_CLEAN}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Apply custom patches (patches/*.patch)
+        run: |
+          set -euo pipefail
+          if compgen -G "patches/*.patch" > /dev/null; then
+            for p in patches/*.patch; do
+              echo "Applying $p..."
+              git -C source apply --verbose "$GITHUB_WORKSPACE/$p"
+            done
+          else
+            echo "No custom patches found in patches/"
+          fi
+
+      - name: Patch Config.json.in (Universal ARM64 + JIT stats & logging)
+        run: |
+          set -euo pipefail
+          python3 - << 'PY'
+          import json, os, pathlib
+
+          cfg_path = pathlib.Path("source/FEXCore/Source/Interface/Config/Config.json.in")
+          if not cfg_path.exists():
+              raise SystemExit(f"Config.json.in not found at {cfg_path}")
+
+          data = json.loads(cfg_path.read_text(encoding="utf-8"))
+          opts = data["Options"]
+
+          profile = os.environ["PERF_PROFILE"]
+          log_enabled = os.environ["LOG_ENABLED"] == "true"
+          debug_sym = os.environ["DEBUG_SYM"] == "true"
+
+          def set_default(section, key, value):
+              if section in opts and key in opts[section]:
+                  old = opts[section][key].get("Default")
+                  opts[section][key]["Default"] = str(value)
+                  print(f"[PATCH] {section}.{key}: {old} -> {value}")
+              else:
+                  print(f"[SKIP]  {section}.{key} not found in this FEX version")
+
+          # --- 1. Память и JIT ---
+          set_default("Emulation", "DisableL2Cache", "true")
+          set_default("Emulation", "DynamicL1Cache", "true")
+          set_default("Emulation", "DynamicL1CacheIncreaseCountHeuristic", "150")
+          set_default("Emulation", "DynamicL1CacheDecreaseCountHeuristic", "15")
+          set_default("CPU", "DiskCache", "false")
+          set_default("CPU", "Multiblock", "true")
+          set_default("CPU", "MaxInst", "2500")
+          set_default("CPU", "SmallTSCScale", "true")
+          set_default("CPU", "HideHybrid", "true")
+
+          # --- 2. Профиль TSO / SMC ---
+          set_default("Hacks", "VectorTSOEnabled", "false")
+          set_default("Hacks", "MemcpySetTSOEnabled", "false")
+          set_default("Hacks", "HalfBarrierTSOEnabled", "true")
+          set_default("Hacks", "VolatileMetadata", "true")
+          set_default("Hacks", "KernelUnalignedAtomicBackpatching", "true")
+          set_default("Hacks", "X87ReducedPrecision", "true")
+
+          if profile == "max_fps":
+              set_default("Hacks", "TSOEnabled", "false")
+              set_default("Hacks", "SMCChecks", "FEXCore::Config::CONFIG_SMC_NONE")
+          else:
+              set_default("Hacks", "TSOEnabled", "true")
+              set_default("Hacks", "SMCChecks", "FEXCore::Config::CONFIG_SMC_MTRACK")
+
+          # --- 3. Логирование, статистика JIT и символы для профайлера ---
+          if log_enabled:
+              set_default("Logging", "SilentLog", "false")
+              set_default("Logging", "OutputLog", "/storage/emulated/0/Download/fexcore.log")
+              set_default("Logging", "TelemetryDirectory", "/storage/emulated/0/Download/fex_telemetry")
+              set_default("Logging", "ProfileStats", "true")
+              set_default("Debug", "DisableTelemetry", "false")
+          else:
+              set_default("Logging", "SilentLog", "true")
+              set_default("Logging", "ProfileStats", "false")
+              set_default("Debug", "DisableTelemetry", "true")
+
+          if debug_sym:
+              set_default("Debug", "BlockJITNaming", "true")
+              set_default("Debug", "LibraryJITNaming", "true")
+
+          cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          print("Config.json.in updated successfully.")
+          PY
+
+      - name: Build FEXCore PE DLLs (ARM64EC + WOW64)
+        run: |
+          set -euo pipefail
+          cd source
+          TOOLCHAIN="$PWD/Data/CMake/toolchain_mingw.cmake"
+          [ -f "$TOOLCHAIN" ] || TOOLCHAIN="$PWD/toolchain_mingw.cmake"
+
+          PE_FLAGS="-O3 -DNDEBUG -march=armv8-a"
+          if [ "$DEBUG_SYM" = "true" ]; then
+            PE_FLAGS="${PE_FLAGS} -gline-tables-only -fno-omit-frame-pointer"
+          fi
+
+          build_dll() {
+            local triple="$1"
+            local stage="$2"
+            local dir="build-${triple}"
+            rm -rf "$dir" && mkdir -p "$dir"
+            cmake -S . -B "$dir" -G Ninja -Wno-dev \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_FLAGS_RELEASE="$PE_FLAGS" \
+              -DCMAKE_CXX_FLAGS_RELEASE="$PE_FLAGS" \
+              -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+              -DMINGW_TRIPLE="${triple}-w64-mingw32" \
+              -DCMAKE_INSTALL_PREFIX=/usr \
+              -DCMAKE_INSTALL_LIBDIR=/usr/lib/wine/aarch64-windows \
+              -DTUNE_ARCH=generic \
+              -DTUNE_CPU=none \
+              -DENABLE_JEMALLOC_GLIBC_ALLOC=False \
+              -DENABLE_LTO=False \
+              -DENABLE_ASSERTIONS=False \
+              -DBUILD_TESTING=False \
+              -DBUILD_TESTS=False \
+              ${FEX_OVERRIDE:+"$FEX_OVERRIDE"}
+            ninja -C "$dir" -j "$(nproc)"
+            DESTDIR="$stage" ninja -C "$dir" install
+          }
+
+          build_dll "arm64ec" "$GITHUB_WORKSPACE/stage-ec"
+          build_dll "aarch64" "$GITHUB_WORKSPACE/stage-wow"
+
+      - name: Build FEXCore UnixLib (.so)
+        run: |
+          set -euo pipefail
+          UNIX_SRC="source/Source/Windows/UnixLib"
+          if [ ! -f "$UNIX_SRC/FEXUnixLib.cpp" ]; then
+            echo "::warning::Выбранная версия FEX (${FEX_REF}) не содержит UnixLib (добавлен в FEX-2607+)."
+            echo "HAS_UNIXLIB=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          # Универсальный таргет ARMv8-A; LSE/FlagM/SVE определяются в рантайме
+          OPT_FLAGS="-O3 -march=armv8-a"
+          if [ "$DEBUG_SYM" = "true" ]; then
+            OPT_FLAGS="${OPT_FLAGS} -gline-tables-only -fno-omit-frame-pointer"
+          fi
+
+          if [ "$LIBC" = "bionic" ]; then
+            NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+            if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+              echo "::error::Android NDK не найден на раннере"
+              exit 1
+            fi
+            echo "Using Android NDK: $NDK"
+
+            python3 - << 'PY'
+          import pathlib, re
+
+          cm = pathlib.Path("source/Source/Windows/UnixLib/CMakeLists.txt")
+          if cm.exists():
+              txt = cm.read_text(encoding="utf-8")
+              txt = re.sub(r'\brt\b', '', txt)
+              cm.write_text(txt, encoding="utf-8")
+
+          cpp = pathlib.Path("source/Source/Windows/UnixLib/FEXUnixLib.cpp")
+          src = cpp.read_text(encoding="utf-8")
+          if ("shm_open" in src or "shm_unlink" in src) and "__ANDROID__" not in src:
+              shim = """#if defined(__ANDROID__)
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <sys/stat.h>
+          static inline int fex_bionic_shm_open(const char*, int, mode_t) { errno = ENOSYS; return -1; }
+          static inline int fex_bionic_shm_unlink(const char*) { errno = ENOSYS; return -1; }
+          #define shm_open fex_bionic_shm_open
+          #define shm_unlink fex_bionic_shm_unlink
+          #endif
+          """
+              cpp.write_text(shim + "\n" + src, encoding="utf-8")
+              print("Injected Android Bionic shm_open/shm_unlink shim")
+          PY
+
+            echo "UnixLib (bionic) CXXFLAGS: $OPT_FLAGS"
+
+            cmake -S "$UNIX_SRC" -B build-unix -G Ninja -Wno-dev \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=arm64-v8a \
+              -DANDROID_PLATFORM=android-28 \
+              -DCMAKE_C_FLAGS_RELEASE="$OPT_FLAGS" \
+              -DCMAKE_CXX_FLAGS_RELEASE="$OPT_FLAGS" \
+              -DCMAKE_INSTALL_PREFIX=/usr \
+              -DCMAKE_INSTALL_LIBDIR=lib/wine/aarch64-unix
+            ninja -C build-unix -j "$(nproc)"
+            DESTDIR="$GITHUB_WORKSPACE/stage-unix" ninja -C build-unix install
+
+            NDK_STRIP="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+            echo "UNIX_STRIP=$NDK_STRIP" >> "$GITHUB_ENV"
+          else
+            echo "UnixLib (glibc) CXXFLAGS: $OPT_FLAGS"
+
+            cmake -S "$UNIX_SRC" -B build-unix -G Ninja -Wno-dev \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_SYSTEM_NAME=Linux \
+              -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+              -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+              -DCMAKE_C_FLAGS_RELEASE="$OPT_FLAGS" \
+              -DCMAKE_CXX_FLAGS_RELEASE="$OPT_FLAGS" \
+              -DCMAKE_INSTALL_PREFIX=/usr \
+              -DCMAKE_INSTALL_LIBDIR=lib/wine/aarch64-unix
+            ninja -C build-unix -j "$(nproc)"
+            DESTDIR="$GITHUB_WORKSPACE/stage-unix" ninja -C build-unix install
+            echo "UNIX_STRIP=aarch64-linux-gnu-strip" >> "$GITHUB_ENV"
+          fi
+
+          echo "HAS_UNIXLIB=1" >> "$GITHUB_ENV"
+
+      - name: Package .wcp (Winlator / Proton ARM64EC format)
+        run: |
+          set -euo pipefail
+          PKG="$GITHUB_WORKSPACE/pkg"
+          rm -rf "$PKG" out
+          mkdir -p "$PKG/system32" out
+
+          DLL_EC=$(find stage-ec -type f -name '*.dll' | head -n 1)
+          DLL_WOW=$(find stage-wow -type f -name '*.dll' | head -n 1)
+          cp "$DLL_EC" "$PKG/system32/libarm64ecfex.dll"
+          cp "$DLL_WOW" "$PKG/system32/libwow64fex.dll"
+
+          if [ "$DEBUG_SYM" != "true" ]; then
+            /opt/llvm-mingw/bin/llvm-strip --strip-all "$PKG/system32"/*.dll
+          fi
+
+          if [ "$HAS_UNIXLIB" = "1" ]; then
+            mkdir -p "$PKG/aarch64-unix"
+            for name in libarm64ecfex libwow64fex; do
+              SO_FILE=$(find stage-unix -type f -name "${name}.so" | head -n 1)
+              cp "$SO_FILE" "$PKG/aarch64-unix/${name}.so"
+            done
+            if [ "$DEBUG_SYM" != "true" ]; then
+              "$UNIX_STRIP" --strip-unneeded "$PKG/aarch64-unix"/*.so
+            fi
+            chmod 0755 "$PKG/aarch64-unix"/*.so
+
+            jq -n \
+              --arg vn "${PKG_NAME}" \
+              --argjson vc "${GITHUB_RUN_NUMBER}" \
+              --arg desc "FEXCore ${VER_CLEAN} (${COMMIT_SHORT}) + unixlib (${LIBC}), universal arm64 ${PERF_PROFILE}, sym=${DEBUG_SYM}, log=${LOG_ENABLED}" \
+              '{
+                type: "FEXCore",
+                versionName: $vn,
+                versionCode: $vc,
+                description: $desc,
+                author: "FEX-Emu (Universal ARM64 Debug)",
+                files: [
+                  { source: "system32/libarm64ecfex.dll", target: "${system32}/libarm64ecfex.dll" },
+                  { source: "system32/libwow64fex.dll", target: "${system32}/libwow64fex.dll" },
+                  { source: "aarch64-unix/libarm64ecfex.so", target: "${libdir}/wine/aarch64-unix/libarm64ecfex.so" },
+                  { source: "aarch64-unix/libwow64fex.so", target: "${libdir}/wine/aarch64-unix/libwow64fex.so" }
+                ]
+              }' > "$PKG/profile.json"
+          else
+            jq -n \
+              --arg vn "${PKG_NAME}" \
+              --argjson vc "${GITHUB_RUN_NUMBER}" \
+              --arg desc "FEXCore ${VER_CLEAN} (${COMMIT_SHORT}), universal arm64 ${PERF_PROFILE}, sym=${DEBUG_SYM}, log=${LOG_ENABLED} (DLL-only)" \
+              '{
+                type: "FEXCore",
+                versionName: $vn,
+                versionCode: $vc,
+                description: $desc,
+                author: "FEX-Emu (Universal ARM64 Debug)",
+                files: [
+                  { source: "system32/libarm64ecfex.dll", target: "${system32}/libarm64ecfex.dll" },
+                  { source: "system32/libwow64fex.dll", target: "${system32}/libwow64fex.dll" }
+                ]
+              }' > "$PKG/profile.json"
+          fi
+
+          jq empty "$PKG/profile.json"
+          file "$PKG/system32/libwow64fex.dll" | grep -q 'PE32+ executable.*Aarch64'
+          llvm-readobj --coff-load-config "$PKG/system32/libarm64ecfex.dll" | grep -q 'CHPEMetadata'
+
+          if [ "$HAS_UNIXLIB" = "1" ]; then
+            for f in "$PKG/aarch64-unix"/*.so; do
+              file "$f" | grep -q 'ELF 64-bit LSB shared object, ARM aarch64'
+              aarch64-linux-gnu-readelf --dyn-syms -W "$f" | grep -q '__wine_unix_call_funcs'
+              if [ "$DEBUG_SYM" = "true" ]; then
+                aarch64-linux-gnu-readelf -S "$f" | grep -q '\.symtab'
+              fi
+            done
+          fi
+
+          ( cd "$PKG" && tar --owner=0 --group=0 -cf - . | zstd -19 -q -o "$GITHUB_WORKSPACE/out/${PKG_NAME}.wcp" )
+          ls -lh "$GITHUB_WORKSPACE/out/${PKG_NAME}.wcp"
+
+      - name: Upload .wcp Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PKG_NAME }}
+          path: out/*.wcp
+
+      - name: Create GitHub Release (easy phone download)
+        if: ${{ github.event.inputs.create_release != 'false' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "${{ env.PKG_NAME }}-r${{ github.run_number }}"
+          name: "${{ env.PKG_NAME }}"
+          body: |
+            ### FEXCore Universal ARM64 (Debug / Profiling)
+            - **Версия FEX**: `${{ env.FEX_REF }}` (`${{ env.COMMIT_SHORT }}`)
+            - **Таргет**: `-march=armv8-a` (динамическое определение LSE/FlagM/SVE)
+            - **Профиль**: `${{ env.PERF_PROFILE }}`
+            - **Символы (`simpleperf`)**: `${{ env.DEBUG_SYM }}` (`-gline-tables-only -fno-omit-frame-pointer`, без `strip`)
+            - **Логирование / ProfileStats**: `${{ env.LOG_ENABLED }}` (`/storage/emulated/0/Download/fexcore.log`)
+            - **UnixLib**: `${{ env.LIBC }}` (`HAS_UNIXLIB=${{ env.HAS_UNIXLIB }}`)
+          files: out/*.wcp
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
