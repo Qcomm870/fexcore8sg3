@@ -1,4 +1,4 @@
-name: Build Turnip A735 Fine-Tuned
+name: Build Turnip A735 Fine-Tuned (v25)
 
 on:
   workflow_dispatch:
@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply v23 A735 patches (drop cached-coherent staging & 256B UBO coalescing)
+      - name: Clone repos & apply v25 A735 optimizations
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -56,17 +56,15 @@ jobs:
 
           (
             cd wn-drivers/mesa_ref
+            # v25: removed 31-tu-z-lrz-rescue.py (needs sysmem), 70-tu-skip-rast-order-barriers.py, 72-tu-rast-order-prim-mode.py
             for script in \
               30-tu-z-mutable.py \
-              31-tu-z-lrz-rescue.py \
               32-tu-z-texfast.py \
               60-tu-sysmem-wfi-relax.py \
               61-tu-lrz-fs-sideeffects-no-invalidate.py \
               62-tu-draw-state-skip-identical.py \
               65-tu-z-shader-cache.py \
-              70-tu-skip-rast-order-barriers.py \
               71-tu-lrz-no-sticky-stencil-disable.py \
-              72-tu-rast-order-prim-mode.py \
               73-tu-vb-dedup.py \
               75-tu-sample-shading-gate.py
             do
@@ -97,12 +95,13 @@ jobs:
             done
           )
 
-          # 2. Apply v16 A735 touchpoints (highest_bank_bit=16, FP16 ALU folding)
+          # 2. Apply v25 A735 touchpoints (keep Concurrent Binning, Bin Merging, and balanced autotune)
           python3 - << 'EOF'
           import os
           import re
+          import subprocess
 
-          # --- A. Ensure FD735 recognizes 0x07030501 in freedreno_devices.py ---
+          # --- A. Ensure FD735 recognizes 0x07030501 + highest_bank_bit=16 in freedreno_devices.py ---
           fd_dev = "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"
           with open(fd_dev, "r", encoding="utf-8") as f:
               dtxt = f.read()
@@ -142,8 +141,6 @@ jobs:
           if fd_changed:
               with open(fd_dev, "w", encoding="utf-8") as f:
                   f.write(dtxt)
-
-
 
           # --- B. Skip unused A6XX load_state CS space reservation on A7XX+ (tu_pipeline.cc) ---
           pipe_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_pipeline.cc"
@@ -220,7 +217,7 @@ jobs:
                       f.write(ctxt_new)
                   print("[APPLIED] Raised minimum TU_CS_MODE_GROW BO size to 128KB in tu_cs.cc.")
 
-          # --- G. v21: ir3_compiler.c (keep upstream max_unroll=32, max_const_geom/frag=512) ---
+          # --- G. ir3_compiler.c: keep upstream max_unroll=32, max_const_geom/frag=512 ---
           ir3_comp = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_compiler.c"
           if os.path.isfile(ir3_comp):
               with open(ir3_comp, "r", encoding="utf-8") as f:
@@ -238,9 +235,9 @@ jobs:
               if n_cg or n_cf:
                   with open(ir3_comp, "w", encoding="utf-8") as f:
                       f.write(ictxt_new)
-                  print(f"[APPLIED] ir3_compiler.c v21 tuning: max_unroll=32 (upstream), max_const_geom=512 (n={n_cg}), max_const_frag=512 (n={n_cf}).")
+                  print(f"[APPLIED] ir3_compiler.c tuning: max_unroll=32 (upstream), max_const_geom=512 (n={n_cg}), max_const_frag=512 (n={n_cf}).")
 
-          # --- H. Experimental v16: Force mediump (FP16) on FS color outputs + fold into FP16 ALU ---
+          # --- H. Force mediump (FP16) on FS color outputs + fold into FP16 ALU ---
           ir3_nir = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir.c"
           if os.path.isfile(ir3_nir):
               with open(ir3_nir, "r", encoding="utf-8") as f:
@@ -262,27 +259,7 @@ jobs:
                   ntxt = ntxt.replace(target_out, inject_fp16, 1)
                   with open(ir3_nir, "w", encoding="utf-8") as f:
                       f.write(ntxt)
-                  print("[APPLIED] Experimental FP16 color output precision + algebraic/copy_prop/dce folding in ir3_nir.c.")
-
-          # --- I. Aggressive GMEM preference (50% bias) & lower small-RP threshold (< 2) in tu_autotune.cc ---
-          auto_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_autotune.cc"
-          if os.path.isfile(auto_cc):
-              with open(auto_cc, "r", encoding="utf-8") as f:
-                  atxt = f.read()
-              atxt_new, n1 = re.subn(
-                  r'gmem_bandwidth\s*=\s*\(gmem_bandwidth\s*\*\s*11\s*\+\s*total_draw_call_bandwidth\)\s*/\s*10;',
-                  'gmem_bandwidth = (gmem_bandwidth * 5 + total_draw_call_bandwidth) / 10;',
-                  atxt,
-              )
-              atxt_new, n2 = re.subn(
-                  r'(!config\.test\(mod_flag::TUNE_SMALL\)\s*&&\s*rp_state->drawcall_count\s*<\s*)5\b',
-                  r'\g<1>2',
-                  atxt_new,
-              )
-              if n1 or n2:
-                  with open(auto_cc, "w", encoding="utf-8") as f:
-                      f.write(atxt_new)
-                  print(f"[APPLIED] tu_autotune.cc 50% GMEM bias (bw={n1}, small_rp={n2}).")
+                  print("[APPLIED] FP16 color output precision + algebraic/copy_prop/dce folding in ir3_nir.c.")
 
           # --- J. Verify upstream MR 44838 (KGSL zero-timeout timeline poll fix) ---
           kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
@@ -309,7 +286,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- L. v19: Bake noconform,hiprio,gmem_warmup,nocb,nobinmerging + prefer_gmem + LOD +1.50 ---
+          # --- L. v25: Bake noconform,hiprio + LOD +1.50 + 2G cache (NO nocb/nobinmerging/gmem_warmup/prefer_gmem) ---
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -327,14 +304,14 @@ jobs:
           #include <stdlib.h>
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
-              setenv("TU_DEBUG", "noconform,hiprio,gmem_warmup,nocb,nobinmerging", 0);
-              setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 0);
+              setenv("TU_DEBUG", "noconform,hiprio", 0);
               setenv("TU_Z_LODBIAS", "45", 0);
+              setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 0);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"[APPLIED] Baked noconform,hiprio,gmem_warmup,nocb,nobinmerging + prefer_gmem + TU_Z_LODBIAS=45 into {target_cc}.")
+              print(f"[APPLIED] v25 Baked TU_DEBUG=noconform,hiprio + TU_Z_LODBIAS=45 + 2G cache into {target_cc}.")
 
           # --- M. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector) ---
           bt_sh = "wn-drivers/build_turnip.sh"
@@ -426,9 +403,8 @@ jobs:
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
           print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector + align-functions=32.")
 
-          # --- N. v23 Diagnostics: git diff --stat + FD732/FD735 device info ---
-          import subprocess
-          print("=== git diff --stat (v23 active patches) ===")
+          # --- N. v25 Diagnostics: git diff --stat + FD732/FD735 device info ---
+          print("=== git diff --stat (v25 active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
           with open(fd_dev, "r", encoding="utf-8") as f:
               for idx, line in enumerate(f, 1):
@@ -442,7 +418,7 @@ jobs:
           cd wn-drivers
           export MESA_LOCAL_SRC="$PWD/mesa_ref"
           export BUILD_VARIANTS="b"
-          export BUILD_VERSION="A735-tuned"
+          export BUILD_VERSION="A735-tuned-v25"
           bash build_wn_turnip.sh
 
           cd ..
@@ -458,5 +434,5 @@ jobs:
       - name: Upload Adrenotools A735 Tuned ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Turnip-A735-Tuned
+          name: Turnip-A735-Tuned-v25
           path: out/*.zip
