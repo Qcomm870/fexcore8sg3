@@ -5,8 +5,8 @@ name: Build FEXCore Universal ARM64 (.wcp)
 #
 # Оптимизации на уровне кода и компиляции (пресеты Winlator FEX_* полностью открыты):
 # - Универсальный ISA -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720
-# - -fomit-frame-pointer -fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections
-# - ThinLTO (-flto=thin) для FEXUnixLib.so (PE DLLs FEX используют кастомный -nostdlib CRT, где LTO ломает символы)
+# - -fomit-frame-pointer -ffunction-sections -fdata-sections (без -fno-math-errno, чтобы Clang не генерировал sincos)
+# - ThinLTO (-flto=thin) для FEXUnixLib.so
 # - enable_fex_logging по умолчанию false (nolog — без лишнего расхода CPU/Вт)
 
 on:
@@ -181,7 +181,7 @@ jobs:
           [ -f "$TOOLCHAIN" ] || TOOLCHAIN="$PWD/toolchain_mingw.cmake"
 
           ARCH_FLAGS="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720"
-          OPT_EXTRA="-fomit-frame-pointer -fno-math-errno -fno-trapping-math -fno-builtin-sincos -ffunction-sections -fdata-sections"
+          OPT_EXTRA="-fomit-frame-pointer -ffunction-sections -fdata-sections"
 
           build_dll() {
             local triple="$1"
@@ -400,7 +400,7 @@ jobs:
           body: |
             ### FEXCore Universal ARM64
             - **Версия FEX**: `${{ env.FEX_REF }}-r${{ github.run_number }}` (`${{ env.COMMIT_SHORT }}`)
-            - **ISA / Флаги**: `armv8.2-a+lse+rcpc+fp16+dotprod+crypto`, `-mtune=cortex-a720`, `-fomit-frame-pointer`, `-fno-math-errno`, `-fno-trapping-math`
+            - **ISA / Флаги**: `armv8.2-a+lse+rcpc+fp16+dotprod+crypto`, `-mtune=cortex-a720`, `-fomit-frame-pointer`
             - **ThinLTO**: включён для `FEXUnixLib.so`
             - **Пресеты Winlator**: полностью открыты для изменения пользователем
             - **UnixLib**: `${{ env.LIBC }}` (`HAS_UNIXLIB=${{ env.HAS_UNIXLIB }}`)
