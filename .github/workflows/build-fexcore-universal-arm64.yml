@@ -4,9 +4,9 @@ name: Build FEXCore Universal ARM64 (.wcp)
 # в формате .wcp для Winlator Bionic / Ludashi.
 #
 # Оптимизации на уровне кода и компиляции (пресеты Winlator FEX_* полностью открыты):
-# - ThinLTO (-flto=thin) для libwow64fex.dll (aarch64) и FEXUnixLib.so (без EC-символов arm64ec)
 # - Универсальный ISA -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720
 # - -fomit-frame-pointer -fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections
+# - ThinLTO (-flto=thin) для FEXUnixLib.so (PE DLLs FEX используют кастомный -nostdlib CRT, где LTO ломает символы)
 # - enable_fex_logging по умолчанию false (nolog — без лишнего расхода CPU/Вт)
 
 on:
@@ -173,7 +173,7 @@ jobs:
           print("Config.json.in updated successfully.")
           PY
 
-      - name: Build FEXCore PE DLLs (ARM64EC + WOW64 ThinLTO)
+      - name: Build FEXCore PE DLLs (ARM64EC + WOW64, Universal ARMv8.2+LSE+RCPC)
         run: |
           set -euo pipefail
           cd source
@@ -181,22 +181,15 @@ jobs:
           [ -f "$TOOLCHAIN" ] || TOOLCHAIN="$PWD/toolchain_mingw.cmake"
 
           ARCH_FLAGS="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720"
-          OPT_EXTRA="-fomit-frame-pointer -fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections"
+          OPT_EXTRA="-fomit-frame-pointer -fno-math-errno -fno-trapping-math -fno-builtin-sincos -ffunction-sections -fdata-sections"
 
           build_dll() {
             local triple="$1"
             local stage="$2"
-            local use_lto="$3"
             local dir="build-${triple}"
             local c_flags="-O3 -DNDEBUG ${ARCH_FLAGS} ${OPT_EXTRA}"
             local cxx_flags="-O3 -DNDEBUG ${ARCH_FLAGS} ${OPT_EXTRA}"
-            local ld_flags=""
 
-            if [ "$use_lto" = "1" ]; then
-              c_flags="${c_flags} -flto=thin"
-              cxx_flags="${cxx_flags} -flto=thin"
-              ld_flags="-flto=thin"
-            fi
             if [ "$LOG_ENABLED" = "true" ]; then
               c_flags="${c_flags} -g"
               cxx_flags="${cxx_flags} -g"
@@ -204,15 +197,12 @@ jobs:
 
             echo "[$triple] C_FLAGS:   $c_flags"
             echo "[$triple] CXX_FLAGS: $cxx_flags"
-            echo "[$triple] LD_FLAGS:  ${ld_flags:-none}"
 
             rm -rf "$dir" && mkdir -p "$dir"
             cmake -S . -B "$dir" -G Ninja -Wno-dev \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_C_FLAGS_RELEASE="$c_flags" \
               -DCMAKE_CXX_FLAGS_RELEASE="$cxx_flags" \
-              ${ld_flags:+-DCMAKE_SHARED_LINKER_FLAGS_RELEASE="$ld_flags"} \
-              ${ld_flags:+-DCMAKE_EXE_LINKER_FLAGS_RELEASE="$ld_flags"} \
               -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
               -DMINGW_TRIPLE="${triple}-w64-mingw32" \
               -DCMAKE_INSTALL_PREFIX=/usr \
@@ -229,9 +219,8 @@ jobs:
             DESTDIR="$stage" ninja -C "$dir" install
           }
 
-          # arm64ec без ThinLTO (из-за EC-символов libc++ в llvm-mingw), aarch64 (WOW64 / 32-bit игры) с ThinLTO
-          build_dll "arm64ec" "$GITHUB_WORKSPACE/stage-ec" "0"
-          build_dll "aarch64" "$GITHUB_WORKSPACE/stage-wow" "1"
+          build_dll "arm64ec" "$GITHUB_WORKSPACE/stage-ec"
+          build_dll "aarch64" "$GITHUB_WORKSPACE/stage-wow"
 
       - name: Build FEXCore UnixLib (.so)
         run: |
@@ -349,7 +338,7 @@ jobs:
             jq -n \
               --arg vn "${PKG_NAME}" \
               --argjson vc "${GITHUB_RUN_NUMBER}" \
-              --arg desc "FEXCore ${VER_CLEAN}-r${GITHUB_RUN_NUMBER} (${COMMIT_SHORT}) + unixlib (${LIBC}), Universal ARM64 + WOW64 ThinLTO" \
+              --arg desc "FEXCore ${VER_CLEAN}-r${GITHUB_RUN_NUMBER} (${COMMIT_SHORT}) + unixlib (${LIBC}), Universal ARM64" \
               '{
                 type: "FEXCore",
                 versionName: $vn,
@@ -367,7 +356,7 @@ jobs:
             jq -n \
               --arg vn "${PKG_NAME}" \
               --argjson vc "${GITHUB_RUN_NUMBER}" \
-              --arg desc "FEXCore ${VER_CLEAN}-r${GITHUB_RUN_NUMBER} (${COMMIT_SHORT}), Universal ARM64 + WOW64 ThinLTO (DLL-only)" \
+              --arg desc "FEXCore ${VER_CLEAN}-r${GITHUB_RUN_NUMBER} (${COMMIT_SHORT}), Universal ARM64 (DLL-only)" \
               '{
                 type: "FEXCore",
                 versionName: $vn,
@@ -409,10 +398,10 @@ jobs:
           tag_name: "${{ env.PKG_NAME }}-r${{ github.run_number }}"
           name: "${{ env.PKG_NAME }}"
           body: |
-            ### FEXCore Universal ARM64 (WOW64 + UnixLib ThinLTO)
+            ### FEXCore Universal ARM64
             - **Версия FEX**: `${{ env.FEX_REF }}-r${{ github.run_number }}` (`${{ env.COMMIT_SHORT }}`)
             - **ISA / Флаги**: `armv8.2-a+lse+rcpc+fp16+dotprod+crypto`, `-mtune=cortex-a720`, `-fomit-frame-pointer`, `-fno-math-errno`, `-fno-trapping-math`
-            - **ThinLTO**: включён для `libwow64fex.dll` (`aarch64`) и `FEXUnixLib.so`
+            - **ThinLTO**: включён для `FEXUnixLib.so`
             - **Пресеты Winlator**: полностью открыты для изменения пользователем
             - **UnixLib**: `${{ env.LIBC }}` (`HAS_UNIXLIB=${{ env.HAS_UNIXLIB }}`)
           files: out/*.wcp
