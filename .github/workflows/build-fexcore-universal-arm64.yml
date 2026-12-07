@@ -4,9 +4,9 @@ name: Build FEXCore Universal ARM64 (.wcp)
 # в формате .wcp для Winlator Bionic / Ludashi.
 #
 # Оптимизации на уровне кода и компиляции (пресеты Winlator FEX_* не блокируются):
-# - ThinLTO (-flto=thin) для libarm64ecfex.dll, libwow64fex.dll и FEXUnixLib.so
-# - Универсальный ISA -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto (работает на 865..8 Gen 3, 8s Gen 3 и 8 Elite без SIGILL)
-# - Планировщик -mtune=cortex-a720 + аппаратные атомики LSE и барьеры RCPC
+# - Универсальный ISA -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto (865..8 Gen 3, 8s Gen 3 и 8 Elite без SIGILL)
+# - Планировщик -mtune=cortex-a720 + аппаратные атомики LSE и барьеры RCPC для PE DLLs и UnixLib
+# - ThinLTO (-flto=thin) для FEXUnixLib.so (в PE ARM64EC у llvm-mingw ThinLTO ломает линковку EC-символов libc++)
 # - L2 JIT-кэш включён по умолчанию (меньше перекомпиляций и нагрузки CPU; при нехватке RAM можно выключить в пресете)
 
 on:
@@ -44,7 +44,7 @@ permissions:
 
 jobs:
   build-fexcore:
-    name: Build FEXCore Universal (${{ github.event.inputs.perf_profile || 'balanced' }} / ThinLTO)
+    name: Build FEXCore Universal (${{ github.event.inputs.perf_profile || 'balanced' }})
     runs-on: ubuntu-24.04
 
     steps:
@@ -91,7 +91,7 @@ jobs:
           else
             LOG_TAG="nolog"
           fi
-          PKG_NAME="FEXCore-${VER_CLEAN}-UniARM64-ThinLTO-${PROFILE}-${LOG_TAG}-unix-${LIBC}"
+          PKG_NAME="FEXCore-${VER_CLEAN}-UniARM64-${PROFILE}-${LOG_TAG}-unix-${LIBC}"
 
           {
             echo "FEX_REF=${REF}"
@@ -176,7 +176,7 @@ jobs:
           print("Config.json.in updated successfully.")
           PY
 
-      - name: Build FEXCore PE DLLs (ARM64EC + WOW64, Universal ARMv8.2+LSE+RCPC + ThinLTO)
+      - name: Build FEXCore PE DLLs (ARM64EC + WOW64, Universal ARMv8.2+LSE+RCPC)
         run: |
           set -euo pipefail
           cd source
@@ -185,11 +185,9 @@ jobs:
 
           # Универсальный набор инструкций: работает на всех современных Snapdragon (865..8 Gen 3, 8s Gen 3, 8 Elite)
           ARCH_FLAGS="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720"
-          LTO_FLAGS="-flto=thin"
 
-          EXTRA_C_FLAGS="-O3 -DNDEBUG ${ARCH_FLAGS} ${LTO_FLAGS}"
-          EXTRA_CXX_FLAGS="-O3 -DNDEBUG ${ARCH_FLAGS} ${LTO_FLAGS}"
-          EXTRA_LD_FLAGS="${LTO_FLAGS}"
+          EXTRA_C_FLAGS="-O3 -DNDEBUG ${ARCH_FLAGS}"
+          EXTRA_CXX_FLAGS="-O3 -DNDEBUG ${ARCH_FLAGS}"
 
           if [ "$LOG_ENABLED" = "true" ]; then
             EXTRA_C_FLAGS="${EXTRA_C_FLAGS} -g"
@@ -198,7 +196,6 @@ jobs:
 
           echo "PE C_FLAGS:   $EXTRA_C_FLAGS"
           echo "PE CXX_FLAGS: $EXTRA_CXX_FLAGS"
-          echo "PE LD_FLAGS:  $EXTRA_LD_FLAGS"
 
           build_dll() {
             local triple="$1"
@@ -209,8 +206,6 @@ jobs:
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_C_FLAGS_RELEASE="$EXTRA_C_FLAGS" \
               -DCMAKE_CXX_FLAGS_RELEASE="$EXTRA_CXX_FLAGS" \
-              -DCMAKE_SHARED_LINKER_FLAGS_RELEASE="$EXTRA_LD_FLAGS" \
-              -DCMAKE_EXE_LINKER_FLAGS_RELEASE="$EXTRA_LD_FLAGS" \
               -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
               -DMINGW_TRIPLE="${triple}-w64-mingw32" \
               -DCMAKE_INSTALL_PREFIX=/usr \
@@ -346,13 +341,13 @@ jobs:
             jq -n \
               --arg vn "${PKG_NAME}" \
               --argjson vc "${GITHUB_RUN_NUMBER}" \
-              --arg desc "FEXCore ${VER_CLEAN} (${COMMIT_SHORT}) + unixlib (${LIBC}), Universal ARM64 + ThinLTO, ${PERF_PROFILE}" \
+              --arg desc "FEXCore ${VER_CLEAN} (${COMMIT_SHORT}) + unixlib (${LIBC}), Universal ARM64, ${PERF_PROFILE}" \
               '{
                 type: "FEXCore",
                 versionName: $vn,
                 versionCode: $vc,
                 description: $desc,
-                author: "FEX-Emu (Universal ARM64 ThinLTO)",
+                author: "FEX-Emu (Universal ARM64)",
                 files: [
                   { source: "system32/libarm64ecfex.dll", target: "${system32}/libarm64ecfex.dll" },
                   { source: "system32/libwow64fex.dll", target: "${system32}/libwow64fex.dll" },
@@ -364,13 +359,13 @@ jobs:
             jq -n \
               --arg vn "${PKG_NAME}" \
               --argjson vc "${GITHUB_RUN_NUMBER}" \
-              --arg desc "FEXCore ${VER_CLEAN} (${COMMIT_SHORT}), Universal ARM64 + ThinLTO, ${PERF_PROFILE} (DLL-only)" \
+              --arg desc "FEXCore ${VER_CLEAN} (${COMMIT_SHORT}), Universal ARM64, ${PERF_PROFILE} (DLL-only)" \
               '{
                 type: "FEXCore",
                 versionName: $vn,
                 versionCode: $vc,
                 description: $desc,
-                author: "FEX-Emu (Universal ARM64 ThinLTO)",
+                author: "FEX-Emu (Universal ARM64)",
                 files: [
                   { source: "system32/libarm64ecfex.dll", target: "${system32}/libarm64ecfex.dll" },
                   { source: "system32/libwow64fex.dll", target: "${system32}/libwow64fex.dll" }
@@ -406,9 +401,9 @@ jobs:
           tag_name: "${{ env.PKG_NAME }}-r${{ github.run_number }}"
           name: "${{ env.PKG_NAME }}"
           body: |
-            ### FEXCore Universal ARM64 + ThinLTO
+            ### FEXCore Universal ARM64
             - **Версия FEX**: `${{ env.FEX_REF }}` (`${{ env.COMMIT_SHORT }}`)
-            - **ISA / Тюнинг**: `armv8.2-a+lse+rcpc+fp16+dotprod+crypto`, `-mtune=cortex-a720`, `-flto=thin`
+            - **ISA / Тюнинг**: `armv8.2-a+lse+rcpc+fp16+dotprod+crypto`, `-mtune=cortex-a720` (+ ThinLTO для UnixLib)
             - **Совместимость**: Snapdragon 865/870/888, 8 Gen 1/2/3, 8s Gen 3, 8 Elite (Oryon)
             - **Пресеты Winlator**: полностью открыты для изменения пользователем
             - **Профиль по умолчанию**: `${{ env.PERF_PROFILE }}` (`DisableL2Cache=false`, `MaxInst=3500`, `DisableTelemetry=true`)
