@@ -3,11 +3,11 @@ name: Build FEXCore Universal ARM64 (.wcp)
 # Универсальный GitHub Actions workflow для сборки FEXCore (ARM64EC + WOW64 + UnixLib .so)
 # в формате .wcp для Winlator Bionic / Ludashi.
 #
-# Оптимизации на уровне кода и компиляции (пресеты Winlator FEX_* не блокируются):
-# - Универсальный ISA -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto (865..8 Gen 3, 8s Gen 3 и 8 Elite без SIGILL)
-# - Планировщик -mtune=cortex-a720 + аппаратные атомики LSE и барьеры RCPC для PE DLLs и UnixLib
-# - ThinLTO (-flto=thin) для FEXUnixLib.so (в PE ARM64EC у llvm-mingw ThinLTO ломает линковку EC-символов libc++)
-# - L2 JIT-кэш включён по умолчанию (меньше перекомпиляций и нагрузки CPU; при нехватке RAM можно выключить в пресете)
+# Оптимизации на уровне кода и компиляции (пресеты Winlator FEX_* полностью открыты):
+# - ThinLTO (-flto=thin) для libwow64fex.dll (aarch64) и FEXUnixLib.so (без EC-символов arm64ec)
+# - Универсальный ISA -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720
+# - -fomit-frame-pointer -fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections
+# - enable_fex_logging по умолчанию false (nolog — без лишнего расхода CPU/Вт)
 
 on:
   workflow_dispatch:
@@ -31,7 +31,7 @@ on:
           - max_fps
         default: 'balanced'
       enable_fex_logging:
-        description: 'Сборка с логированием FEX (/storage/emulated/0/Download/fexcore.log)'
+        description: 'Логирование FEX (для замеров через GameProf.sh НЕ нужно — оставляй false)'
         type: boolean
         default: false
       create_release:
@@ -44,7 +44,7 @@ permissions:
 
 jobs:
   build-fexcore:
-    name: Build FEXCore Universal (${{ github.event.inputs.perf_profile || 'balanced' }})
+    name: Build FEXCore Universal (${{ github.event.inputs.perf_profile || 'balanced' }} / nolog)
     runs-on: ubuntu-24.04
 
     steps:
@@ -91,7 +91,7 @@ jobs:
           else
             LOG_TAG="nolog"
           fi
-          PKG_NAME="FEXCore-${VER_CLEAN}-UniARM64-${PROFILE}-${LOG_TAG}-unix-${LIBC}"
+          PKG_NAME="FEXCore-${VER_CLEAN}-UniARM64-r${GITHUB_RUN_NUMBER}-${PROFILE}-${LOG_TAG}-unix-${LIBC}"
 
           {
             echo "FEX_REF=${REF}"
@@ -105,9 +105,9 @@ jobs:
           } >> "$GITHUB_ENV"
 
           if grep -q 'set(GIT_DESCRIBE_STRING "FEX-${OVERRIDE_VERSION}")' source/CMakeLists.txt; then
-            echo "FEX_OVERRIDE=-DOVERRIDE_VERSION=${VER_CLEAN}" >> "$GITHUB_ENV"
+            echo "FEX_OVERRIDE=-DOVERRIDE_VERSION=${VER_CLEAN}-r${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
           else
-            echo "FEX_OVERRIDE=-DOVERRIDE_VERSION=FEX-${VER_CLEAN}" >> "$GITHUB_ENV"
+            echo "FEX_OVERRIDE=-DOVERRIDE_VERSION=FEX-${VER_CLEAN}-r${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
           fi
 
       - name: Tune Config.json.in defaults (without locking user/Winlator overrides)
@@ -134,7 +134,6 @@ jobs:
               else:
                   print(f"[SKIP]  {section}.{key} not found in this FEX version")
 
-          # --- 1. Кэши и JIT: меньше перекомпиляций и нагрузки CPU ---
           set_default("Emulation", "DisableL2Cache", "false")
           set_default("Emulation", "DynamicL1Cache", "true")
           set_default("Emulation", "DynamicL1CacheIncreaseCountHeuristic", "100")
@@ -145,7 +144,6 @@ jobs:
           set_default("CPU", "SmallTSCScale", "true")
           set_default("CPU", "HideHybrid", "true")
 
-          # --- 2. Базовая оптимизация TSO/FP для ARM64 ---
           set_default("Hacks", "VectorTSOEnabled", "false")
           set_default("Hacks", "MemcpySetTSOEnabled", "false")
           set_default("Hacks", "HalfBarrierTSOEnabled", "true")
@@ -160,7 +158,6 @@ jobs:
               set_default("Hacks", "TSOEnabled", "true")
               set_default("Hacks", "SMCChecks", "FEXCore::Config::CONFIG_SMC_MTRACK")
 
-          # --- 3. Логирование / телеметрия ---
           if log_enabled:
               set_default("Logging", "SilentLog", "false")
               set_default("Logging", "OutputLog", "/storage/emulated/0/Download/fexcore.log")
@@ -176,36 +173,46 @@ jobs:
           print("Config.json.in updated successfully.")
           PY
 
-      - name: Build FEXCore PE DLLs (ARM64EC + WOW64, Universal ARMv8.2+LSE+RCPC)
+      - name: Build FEXCore PE DLLs (ARM64EC + WOW64 ThinLTO)
         run: |
           set -euo pipefail
           cd source
           TOOLCHAIN="$PWD/Data/CMake/toolchain_mingw.cmake"
           [ -f "$TOOLCHAIN" ] || TOOLCHAIN="$PWD/toolchain_mingw.cmake"
 
-          # Универсальный набор инструкций: работает на всех современных Snapdragon (865..8 Gen 3, 8s Gen 3, 8 Elite)
           ARCH_FLAGS="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720"
-
-          EXTRA_C_FLAGS="-O3 -DNDEBUG ${ARCH_FLAGS}"
-          EXTRA_CXX_FLAGS="-O3 -DNDEBUG ${ARCH_FLAGS}"
-
-          if [ "$LOG_ENABLED" = "true" ]; then
-            EXTRA_C_FLAGS="${EXTRA_C_FLAGS} -g"
-            EXTRA_CXX_FLAGS="${EXTRA_CXX_FLAGS} -g"
-          fi
-
-          echo "PE C_FLAGS:   $EXTRA_C_FLAGS"
-          echo "PE CXX_FLAGS: $EXTRA_CXX_FLAGS"
+          OPT_EXTRA="-fomit-frame-pointer -fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections"
 
           build_dll() {
             local triple="$1"
             local stage="$2"
+            local use_lto="$3"
             local dir="build-${triple}"
+            local c_flags="-O3 -DNDEBUG ${ARCH_FLAGS} ${OPT_EXTRA}"
+            local cxx_flags="-O3 -DNDEBUG ${ARCH_FLAGS} ${OPT_EXTRA}"
+            local ld_flags=""
+
+            if [ "$use_lto" = "1" ]; then
+              c_flags="${c_flags} -flto=thin"
+              cxx_flags="${cxx_flags} -flto=thin"
+              ld_flags="-flto=thin"
+            fi
+            if [ "$LOG_ENABLED" = "true" ]; then
+              c_flags="${c_flags} -g"
+              cxx_flags="${cxx_flags} -g"
+            fi
+
+            echo "[$triple] C_FLAGS:   $c_flags"
+            echo "[$triple] CXX_FLAGS: $cxx_flags"
+            echo "[$triple] LD_FLAGS:  ${ld_flags:-none}"
+
             rm -rf "$dir" && mkdir -p "$dir"
             cmake -S . -B "$dir" -G Ninja -Wno-dev \
               -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_C_FLAGS_RELEASE="$EXTRA_C_FLAGS" \
-              -DCMAKE_CXX_FLAGS_RELEASE="$EXTRA_CXX_FLAGS" \
+              -DCMAKE_C_FLAGS_RELEASE="$c_flags" \
+              -DCMAKE_CXX_FLAGS_RELEASE="$cxx_flags" \
+              ${ld_flags:+-DCMAKE_SHARED_LINKER_FLAGS_RELEASE="$ld_flags"} \
+              ${ld_flags:+-DCMAKE_EXE_LINKER_FLAGS_RELEASE="$ld_flags"} \
               -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
               -DMINGW_TRIPLE="${triple}-w64-mingw32" \
               -DCMAKE_INSTALL_PREFIX=/usr \
@@ -222,8 +229,9 @@ jobs:
             DESTDIR="$stage" ninja -C "$dir" install
           }
 
-          build_dll "arm64ec" "$GITHUB_WORKSPACE/stage-ec"
-          build_dll "aarch64" "$GITHUB_WORKSPACE/stage-wow"
+          # arm64ec без ThinLTO (из-за EC-символов libc++ в llvm-mingw), aarch64 (WOW64 / 32-bit игры) с ThinLTO
+          build_dll "arm64ec" "$GITHUB_WORKSPACE/stage-ec" "0"
+          build_dll "aarch64" "$GITHUB_WORKSPACE/stage-wow" "1"
 
       - name: Build FEXCore UnixLib (.so)
         run: |
@@ -235,7 +243,7 @@ jobs:
             exit 0
           fi
 
-          OPT_FLAGS="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720 -flto=thin"
+          OPT_FLAGS="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720 -fomit-frame-pointer -flto=thin"
 
           if [ "$LIBC" = "bionic" ]; then
             NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
@@ -273,7 +281,7 @@ jobs:
 
             NDK_CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang++"
             if ! "$NDK_CLANG" $OPT_FLAGS -x c++ -c /dev/null -o /dev/null 2>/dev/null; then
-              OPT_FLAGS="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -flto=thin"
+              OPT_FLAGS="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -fomit-frame-pointer -flto=thin"
             fi
             echo "UnixLib (bionic) CXXFLAGS: $OPT_FLAGS"
 
@@ -292,9 +300,9 @@ jobs:
             NDK_STRIP="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
             echo "UNIX_STRIP=$NDK_STRIP" >> "$GITHUB_ENV"
           else
-            OPT_FLAGS_GCC="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720"
+            OPT_FLAGS_GCC="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720 -fomit-frame-pointer"
             if ! aarch64-linux-gnu-g++ $OPT_FLAGS_GCC -x c++ -c /dev/null -o /dev/null 2>/dev/null; then
-              OPT_FLAGS_GCC="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto"
+              OPT_FLAGS_GCC="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -fomit-frame-pointer"
             fi
             echo "UnixLib (glibc) CXXFLAGS: $OPT_FLAGS_GCC"
 
@@ -341,7 +349,7 @@ jobs:
             jq -n \
               --arg vn "${PKG_NAME}" \
               --argjson vc "${GITHUB_RUN_NUMBER}" \
-              --arg desc "FEXCore ${VER_CLEAN} (${COMMIT_SHORT}) + unixlib (${LIBC}), Universal ARM64, ${PERF_PROFILE}" \
+              --arg desc "FEXCore ${VER_CLEAN}-r${GITHUB_RUN_NUMBER} (${COMMIT_SHORT}) + unixlib (${LIBC}), Universal ARM64 + WOW64 ThinLTO" \
               '{
                 type: "FEXCore",
                 versionName: $vn,
@@ -359,7 +367,7 @@ jobs:
             jq -n \
               --arg vn "${PKG_NAME}" \
               --argjson vc "${GITHUB_RUN_NUMBER}" \
-              --arg desc "FEXCore ${VER_CLEAN} (${COMMIT_SHORT}), Universal ARM64, ${PERF_PROFILE} (DLL-only)" \
+              --arg desc "FEXCore ${VER_CLEAN}-r${GITHUB_RUN_NUMBER} (${COMMIT_SHORT}), Universal ARM64 + WOW64 ThinLTO (DLL-only)" \
               '{
                 type: "FEXCore",
                 versionName: $vn,
@@ -401,12 +409,11 @@ jobs:
           tag_name: "${{ env.PKG_NAME }}-r${{ github.run_number }}"
           name: "${{ env.PKG_NAME }}"
           body: |
-            ### FEXCore Universal ARM64
-            - **Версия FEX**: `${{ env.FEX_REF }}` (`${{ env.COMMIT_SHORT }}`)
-            - **ISA / Тюнинг**: `armv8.2-a+lse+rcpc+fp16+dotprod+crypto`, `-mtune=cortex-a720` (+ ThinLTO для UnixLib)
-            - **Совместимость**: Snapdragon 865/870/888, 8 Gen 1/2/3, 8s Gen 3, 8 Elite (Oryon)
+            ### FEXCore Universal ARM64 (WOW64 + UnixLib ThinLTO)
+            - **Версия FEX**: `${{ env.FEX_REF }}-r${{ github.run_number }}` (`${{ env.COMMIT_SHORT }}`)
+            - **ISA / Флаги**: `armv8.2-a+lse+rcpc+fp16+dotprod+crypto`, `-mtune=cortex-a720`, `-fomit-frame-pointer`, `-fno-math-errno`, `-fno-trapping-math`
+            - **ThinLTO**: включён для `libwow64fex.dll` (`aarch64`) и `FEXUnixLib.so`
             - **Пресеты Winlator**: полностью открыты для изменения пользователем
-            - **Профиль по умолчанию**: `${{ env.PERF_PROFILE }}` (`DisableL2Cache=false`, `MaxInst=3500`, `DisableTelemetry=true`)
             - **UnixLib**: `${{ env.LIBC }}` (`HAS_UNIXLIB=${{ env.HAS_UNIXLIB }}`)
           files: out/*.wcp
         env:
