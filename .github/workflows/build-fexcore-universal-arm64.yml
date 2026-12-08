@@ -173,6 +173,65 @@ jobs:
           print("Config.json.in updated successfully.")
           PY
 
+      - name: Patch FEXCore C++ (Spin/PAUSE + RAM optimization)
+        run: |
+          set -euo pipefail
+          python3 - << 'PY'
+          import pathlib, re
+
+          root = pathlib.Path("source")
+
+          def patch_file(rel, fn, desc):
+              p = root / rel
+              if not p.exists():
+                  print(f"[MISS]  {rel} not found")
+                  return
+              old = p.read_text(encoding="utf-8", errors="ignore")
+              new = fn(old)
+              if new != old:
+                  p.write_text(new, encoding="utf-8")
+                  print(f"[PATCH] {rel}: {desc}")
+              else:
+                  print(f"[SKIP]  {rel}: pattern not matched ({desc})")
+
+          def patch_spin(s):
+              s2 = re.sub(r'asm\s+volatile\(\s*"yield"\s*:::\s*"memory"\s*\)', 'asm volatile("isb" ::: "memory")', s)
+              s2 = re.sub(r'__yield\(\)', 'asm volatile("isb" ::: "memory")', s2)
+              return s2
+          for rel in [
+              "FEXCore/Include/FEXCore/Utils/SpinWaitLock.h",
+              "FEXCore/Source/Utils/SpinWaitLock.cpp",
+          ]:
+              patch_file(rel, patch_spin, "yield -> isb in SpinWaitLock")
+
+          def patch_jit_pause(s):
+              if "OpSize" in s and "yield();" in s:
+                  return re.sub(
+                      r'(DEF_OP\(Pause\)[\s\S]{0,400}?)\byield\(\);',
+                      r'\1isb();',
+                      s,
+                  )
+              return s
+          for p in (root / "FEXCore/Source/Interface/Core/JIT").glob("*.cpp"):
+              patch_file(str(p.relative_to(root)), patch_jit_pause, "JIT Pause yield() -> isb()")
+
+          def patch_rpmalloc(s):
+              s2 = re.sub(r'(#define\s+MAX_THREAD_SPAN_CACHE\s+)\d+', r'\g<1>64', s)
+              s2 = re.sub(r'(#define\s+MAX_THREAD_SPAN_LARGE_CACHE\s+)\d+', r'\g<1>8', s)
+              s2 = re.sub(r'(#define\s+DEFAULT_SPAN_MAP_COUNT\s+)\d+', r'\g<1>16', s)
+              return s2
+          patch_file("External/rpmalloc/rpmalloc/rpmalloc.c", patch_rpmalloc, "trim per-thread cache & span map count")
+
+          def patch_scbm(s):
+              s2 = re.sub(r'(\b(?:DEFAULT|INITIAL)_BUFFER_SIZE\s*=\s*)(?:8|16)\s*\*\s*1024\s*\*\s*1024', r'\g<1>4 * 1024 * 1024', s)
+              return s2
+          for rel in [
+              "FEXCore/Source/Interface/Core/SharedCodeBufferManager.h",
+              "FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp",
+          ]:
+              patch_file(rel, patch_scbm, "cap per-thread CodeBuffer size")
+          PY
+
       - name: Build FEXCore PE DLLs (ARM64EC + WOW64, Universal ARMv8.2+LSE+RCPC)
         run: |
           set -euo pipefail
@@ -402,6 +461,7 @@ jobs:
             - **Версия FEX**: `${{ env.FEX_REF }}-r${{ github.run_number }}` (`${{ env.COMMIT_SHORT }}`)
             - **ISA / Флаги**: `armv8.2-a+lse+rcpc+fp16+dotprod+crypto`, `-mtune=cortex-a720`, `-fomit-frame-pointer`
             - **ThinLTO**: включён для `FEXUnixLib.so`
+            - **Патчи FEXCore C++**: `SpinWaitLock`/`Pause` (`yield` → `isb`), сжатие per-thread кешей `rpmalloc` и `CodeBuffer`
             - **Пресеты Winlator**: полностью открыты для изменения пользователем
             - **UnixLib**: `${{ env.LIBC }}` (`HAS_UNIXLIB=${{ env.HAS_UNIXLIB }}`)
           files: out/*.wcp
