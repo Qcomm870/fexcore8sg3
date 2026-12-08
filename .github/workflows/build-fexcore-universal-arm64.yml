@@ -5,7 +5,7 @@ name: Build FEXCore Universal ARM64 (.wcp)
 #
 # Оптимизации на уровне кода и компиляции (пресеты Winlator FEX_* полностью открыты):
 # - Универсальный ISA -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720
-# - -fomit-frame-pointer -ffunction-sections -fdata-sections (без -fno-math-errno, чтобы Clang не генерировал sincos)
+# - -fomit-frame-pointer -ffunction-sections -fdata-sections + -Wl,--gc-sections (без -fno-math-errno)
 # - ThinLTO (-flto=thin) для FEXUnixLib.so
 # - enable_fex_logging по умолчанию false (nolog — без лишнего расхода CPU/Вт)
 
@@ -173,7 +173,7 @@ jobs:
           print("Config.json.in updated successfully.")
           PY
 
-      - name: Patch FEXCore C++ (Pause->isb + RAM/L1/CodeBuffer)
+      - name: Patch FEXCore C++ + Diagnostics (Dispatcher / BranchOps / MemoryOps / HostFeatures)
         run: |
           set -euo pipefail
           python3 - << 'PY'
@@ -228,6 +228,33 @@ jobs:
                   s,
               )
           patch_file("FEXCore/Source/Interface/Core/LookupCache.h", patch_l1, "MAX_L1_ENTRIES 1M -> 256K")
+
+          # 4. Diagnostics for r11 CPU/Watt/Stutter targets
+          diag_targets = [
+              ("FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp",
+               r'(ExitFunction|LoopTop|mrs\(|FPCR|Lookup|wfe|yield|isb)'),
+              ("FEXCore/Source/Interface/Core/JIT/BranchOps.cpp",
+               r'(DEF_OP\(|ExitFunction|Syscall|mrs\(|dmb\(|yield|isb|CallRet)'),
+              ("FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp",
+               r'(HalfBarrier|dmb\(|ldar|stlr|ldapr|SupportsTSO|TSO)'),
+              ("Source/Common/HostFeatures.cpp",
+               r'(HostFeatures|AFP|RCPC|FlagM|FRINT|off|disable)'),
+              ("Source/Windows/UnixLib/FEXUnixLib.cpp",
+               r'(yield|futex|wait|spin|sleep|sched)'),
+          ]
+          for rel, pat in diag_targets:
+              p = root / rel
+              if not p.exists():
+                  print(f"[DIAG]  {rel}: NOT FOUND")
+                  continue
+              rx = re.compile(pat, re.IGNORECASE)
+              hits = []
+              for idx, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                  if rx.search(line):
+                      hits.append(f"  L{idx}: {line.strip()[:140]}")
+              print(f"[DIAG]  {rel}: {len(hits)} hits")
+              for h in hits[:30]:
+                  print(h)
           PY
 
       - name: Build FEXCore PE DLLs (ARM64EC + WOW64, Universal ARMv8.2+LSE+RCPC)
@@ -260,6 +287,7 @@ jobs:
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_C_FLAGS_RELEASE="$c_flags" \
               -DCMAKE_CXX_FLAGS_RELEASE="$cxx_flags" \
+              -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--gc-sections" \
               -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
               -DMINGW_TRIPLE="${triple}-w64-mingw32" \
               -DCMAKE_INSTALL_PREFIX=/usr \
@@ -289,7 +317,7 @@ jobs:
             exit 0
           fi
 
-          OPT_FLAGS="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720 -fomit-frame-pointer -flto=thin"
+          OPT_FLAGS="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720 -fomit-frame-pointer -ffunction-sections -fdata-sections -flto=thin"
 
           if [ "$LIBC" = "bionic" ]; then
             NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
@@ -327,7 +355,7 @@ jobs:
 
             NDK_CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang++"
             if ! "$NDK_CLANG" $OPT_FLAGS -x c++ -c /dev/null -o /dev/null 2>/dev/null; then
-              OPT_FLAGS="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -fomit-frame-pointer -flto=thin"
+              OPT_FLAGS="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -fomit-frame-pointer -ffunction-sections -fdata-sections -flto=thin"
             fi
             echo "UnixLib (bionic) CXXFLAGS: $OPT_FLAGS"
 
@@ -337,7 +365,7 @@ jobs:
               -DANDROID_ABI=arm64-v8a \
               -DANDROID_PLATFORM=android-28 \
               -DCMAKE_CXX_FLAGS="$OPT_FLAGS" \
-              -DCMAKE_SHARED_LINKER_FLAGS="-flto=thin" \
+              -DCMAKE_SHARED_LINKER_FLAGS="-flto=thin -Wl,--gc-sections" \
               -DCMAKE_INSTALL_PREFIX=/usr \
               -DCMAKE_INSTALL_LIBDIR=lib/wine/aarch64-unix
             ninja -C build-unix -j "$(nproc)"
@@ -346,9 +374,9 @@ jobs:
             NDK_STRIP="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
             echo "UNIX_STRIP=$NDK_STRIP" >> "$GITHUB_ENV"
           else
-            OPT_FLAGS_GCC="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720 -fomit-frame-pointer"
+            OPT_FLAGS_GCC="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720 -fomit-frame-pointer -ffunction-sections -fdata-sections"
             if ! aarch64-linux-gnu-g++ $OPT_FLAGS_GCC -x c++ -c /dev/null -o /dev/null 2>/dev/null; then
-              OPT_FLAGS_GCC="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -fomit-frame-pointer"
+              OPT_FLAGS_GCC="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -fomit-frame-pointer -ffunction-sections -fdata-sections"
             fi
             echo "UnixLib (glibc) CXXFLAGS: $OPT_FLAGS_GCC"
 
@@ -358,6 +386,7 @@ jobs:
               -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
               -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
               -DCMAKE_CXX_FLAGS="$OPT_FLAGS_GCC" \
+              -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--gc-sections" \
               -DCMAKE_INSTALL_PREFIX=/usr \
               -DCMAKE_INSTALL_LIBDIR=lib/wine/aarch64-unix
             ninja -C build-unix -j "$(nproc)"
@@ -457,7 +486,7 @@ jobs:
           body: |
             ### FEXCore Universal ARM64
             - **Версия FEX**: `${{ env.FEX_REF }}-r${{ github.run_number }}` (`${{ env.COMMIT_SHORT }}`)
-            - **ISA / Флаги**: `armv8.2-a+lse+rcpc+fp16+dotprod+crypto`, `-mtune=cortex-a720`, `-fomit-frame-pointer`
+            - **ISA / Флаги**: `armv8.2-a+lse+rcpc+fp16+dotprod+crypto`, `-mtune=cortex-a720`, `-fomit-frame-pointer`, `--gc-sections`
             - **ThinLTO**: включён для `FEXUnixLib.so`
             - **Патчи FEXCore C++**: `MiscOps` (`Pause/Yield` → `isb()`), `INITIAL_CODE_SIZE` (`16MB` → `4MB`), `MAX_L1_ENTRIES` (`1M` → `256K`)
             - **Пресеты Winlator**: полностью открыты для изменения пользователем
