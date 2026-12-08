@@ -173,7 +173,7 @@ jobs:
           print("Config.json.in updated successfully.")
           PY
 
-      - name: Patch FEXCore C++ (Spin/PAUSE + RAM optimization)
+      - name: Patch FEXCore C++ (Pause->isb + RAM/L1/CodeBuffer)
         run: |
           set -euo pipefail
           python3 - << 'PY'
@@ -196,23 +196,7 @@ jobs:
                   print(f"[SKIP]  {rel}: pattern not matched ({desc})")
                   return False
 
-          # 1. SpinWaitLock (note lowercase include/)
-          def patch_spin(s):
-              s2 = re.sub(r'asm\s+volatile\(\s*"yield"[^)]*\)', 'asm volatile("isb" ::: "memory")', s, flags=re.I)
-              s2 = re.sub(r'__yield\(\)', 'asm volatile("isb" ::: "memory")', s2)
-              return s2
-          for rel in [
-              "FEXCore/include/FEXCore/Utils/SpinWaitLock.h",
-              "FEXCore/Source/Utils/SpinWaitLock.cpp",
-          ]:
-              if not patch_file(rel, patch_spin, "yield -> isb in SpinWaitLock"):
-                  p = root / rel
-                  if p.exists():
-                      for i, ln in enumerate(p.read_text(errors="ignore").splitlines(), 1):
-                          if "yield" in ln.lower() or "wfe" in ln.lower():
-                              print(f"  [DIAG {rel}:{i}] {ln.strip()}")
-
-          # 2. JIT Pause/Yield handler: replace yield()/Hint::YIELD with isb()
+          # 1. JIT Pause/Yield -> isb() in MiscOps.cpp (validated in r8)
           def patch_jit_pause(s):
               s2 = re.sub(
                   r'(DEF_OP\((?:Pause|Yield)\)[\s\S]{0,600}?)\byield\(\);',
@@ -225,42 +209,25 @@ jobs:
                   s2,
               )
               return s2
-          jit_patched = False
-          for p in sorted((root / "FEXCore/Source/Interface/Core/JIT").glob("*.cpp")):
-              rel = str(p.relative_to(root))
-              if patch_file(rel, patch_jit_pause, "JIT Pause/Yield -> isb()"):
-                  jit_patched = True
-          if not jit_patched:
-              for p in sorted((root / "FEXCore/Source/Interface/Core/JIT").glob("*.cpp")):
-                  for i, ln in enumerate(p.read_text(errors="ignore").splitlines(), 1):
-                      if "yield" in ln.lower() or "pause" in ln.lower():
-                          print(f"  [DIAG {p.name}:{i}] {ln.strip()}")
+          patch_file("FEXCore/Source/Interface/Core/JIT/MiscOps.cpp", patch_jit_pause, "JIT Pause/Yield -> isb()")
 
-          # 3. rpmalloc: reduce per-thread span cache & map count
-          def patch_rpmalloc(s):
-              s2 = re.sub(r'(#\s*define\s+MAX_THREAD_SPAN_CACHE\s+)\d+', r'\g<1>64', s)
-              s2 = re.sub(r'(#\s*define\s+MAX_THREAD_SPAN_LARGE_CACHE\s+)\d+', r'\g<1>8', s2)
-              s2 = re.sub(r'(#\s*define\s+DEFAULT_SPAN_MAP_COUNT\s+)\d+', r'\g<1>16', s2)
-              s2 = re.sub(r'(#\s*define\s+ENABLE_UNLIMITED_CACHE\s+)1', r'\g<1>0', s2)
-              return s2
-          if not patch_file("External/rpmalloc/rpmalloc/rpmalloc.c", patch_rpmalloc, "trim rpmalloc thread cache"):
-              rp = root / "External/rpmalloc/rpmalloc/rpmalloc.c"
-              if rp.exists():
-                  for i, ln in enumerate(rp.read_text(errors="ignore").splitlines(), 1):
-                      if re.search(r'#\s*define\s+.*(?:SPAN_CACHE|SPAN_MAP|UNLIMITED_CACHE)', ln):
-                          print(f"  [DIAG rpmalloc.c:{i}] {ln.strip()}")
+          # 2. SharedCodeBufferManager.cpp: 16MB initial CodeBuffer -> 4MB (saves VmRSS across 50+ threads)
+          def patch_scbm(s):
+              return re.sub(
+                  r'(INITIAL_CODE_SIZE\s*=\s*)1024\s*\*\s*1024\s*\*\s*16\b',
+                  r'\g<1>1024 * 1024 * 4',
+                  s,
+              )
+          patch_file("FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp", patch_scbm, "INITIAL_CODE_SIZE 16MB -> 4MB")
 
-          # 4. SharedCodeBufferManager & LookupCache diagnostics/cap
-          for rel in [
-              "FEXCore/Source/Interface/Core/SharedCodeBufferManager.h",
-              "FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp",
-              "FEXCore/Source/Interface/Core/LookupCache.h",
-          ]:
-              p = root / rel
-              if p.exists():
-                  for i, ln in enumerate(p.read_text(errors="ignore").splitlines(), 1):
-                      if re.search(r'(?:BUFFER_SIZE|L1_SIZE|MAX_.*SIZE|1024\s*\*\s*1024)', ln):
-                          print(f"  [DIAG {p.name}:{i}] {ln.strip()}")
+          # 3. LookupCache.h: MAX_L1_ENTRIES 1M -> 256K (4x smaller per-thread L1 table)
+          def patch_l1(s):
+              return re.sub(
+                  r'(MAX_L1_ENTRIES\s*=\s*)1\s*\*\s*1024\s*\*\s*1024\b',
+                  r'\g<1>256 * 1024',
+                  s,
+              )
+          patch_file("FEXCore/Source/Interface/Core/LookupCache.h", patch_l1, "MAX_L1_ENTRIES 1M -> 256K")
           PY
 
       - name: Build FEXCore PE DLLs (ARM64EC + WOW64, Universal ARMv8.2+LSE+RCPC)
@@ -492,7 +459,7 @@ jobs:
             - **Версия FEX**: `${{ env.FEX_REF }}-r${{ github.run_number }}` (`${{ env.COMMIT_SHORT }}`)
             - **ISA / Флаги**: `armv8.2-a+lse+rcpc+fp16+dotprod+crypto`, `-mtune=cortex-a720`, `-fomit-frame-pointer`
             - **ThinLTO**: включён для `FEXUnixLib.so`
-            - **Патчи FEXCore C++**: `SpinWaitLock`/`Pause` (`yield` → `isb`), сжатие per-thread кешей `rpmalloc` и `CodeBuffer`
+            - **Патчи FEXCore C++**: `MiscOps` (`Pause/Yield` → `isb()`), `INITIAL_CODE_SIZE` (`16MB` → `4MB`), `MAX_L1_ENTRIES` (`1M` → `256K`)
             - **Пресеты Winlator**: полностью открыты для изменения пользователем
             - **UnixLib**: `${{ env.LIBC }}` (`HAS_UNIXLIB=${{ env.HAS_UNIXLIB }}`)
           files: out/*.wcp
