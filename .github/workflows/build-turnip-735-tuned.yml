@@ -1,4 +1,4 @@
-name: Build Turnip A735 Shader-Tuned (v38)
+name: Build Turnip A735 Optimized
 
 on:
   workflow_dispatch:
@@ -7,6 +7,10 @@ on:
         description: 'Mesa branch, tag, or commit'
         required: true
         default: 'main'
+      fs_fast_math:
+        description: 'Relax FS FP32 math in ir3_optimize_loop (1 = enabled, 0 = strict IEEE)'
+        required: true
+        default: '1'
 
 jobs:
   build:
@@ -20,10 +24,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-turnip-a735-tuned-${{ github.event.inputs.mesa_ref }}-${{ github.run_id }}
+          key: ccache-turnip-a735-${{ github.event.inputs.mesa_ref }}-${{ github.run_id }}
           restore-keys: |
-            ccache-turnip-a735-tuned-${{ github.event.inputs.mesa_ref }}-
-            ccache-turnip-a735-tuned-
+            ccache-turnip-a735-${{ github.event.inputs.mesa_ref }}-
+            ccache-turnip-a735-
 
       - name: Install build dependencies
         run: |
@@ -33,7 +37,9 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply v38 A735 optimizations
+      - name: Clone repos & apply pure Turnip/IR3 A735 optimizations
+        env:
+          FS_FAST_MATH: ${{ github.event.inputs.fs_fast_math }}
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -56,6 +62,7 @@ jobs:
 
           (
             cd wn-drivers/mesa_ref
+
             for script in \
               30-tu-z-mutable.py \
               31-tu-z-lrz-rescue.py \
@@ -81,7 +88,9 @@ jobs:
             done
 
             for patch_name in \
-              01-u_gralloc-always-use-ubwc-detection.patch
+              01-u_gralloc-always-use-ubwc-detection.patch \
+              7c14092ffb50622f78f9c466d92f2a6c0fce71a7.patch \
+              ec5a9a6d86133c45d3e42bd3583ba3ad9572c3a2.patch
             do
               if [ -n "${VMAP[$patch_name]:-}" ]; then
                 if git apply --check "${VMAP[$patch_name]}" 2>/dev/null; then
@@ -96,83 +105,90 @@ jobs:
             done
           )
 
-          # 2. Apply v38 A735 hardware, QCTDD quirk & env touchpoints
+          # 2. Pure Mesa/Freedreno/IR3 A735 optimizations (NO forced GPU clocks / NO PWR_MAX)
           python3 - << 'EOF'
           import os
           import re
           import subprocess
 
-          # --- A. 128KB minimum grow BO size in tu_cs_init ---
+          fs_fast_math = os.environ.get("FS_FAST_MATH", "1") == "1"
+
+          # --- A. 128KB minimum grow BO size in tu_cs_init (reduces BO alloc ioctls) ---
           cs_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cs.cc"
-          if os.path.isfile(cs_cc):
-              with open(cs_cc, "r", encoding="utf-8") as f:
-                  ctxt = f.read()
-              ctxt_new, n_cs = re.subn(
-                  r'(^[ \t]*)cs->next_bo_size\s*=\s*initial_size;',
-                  r'\1cs->next_bo_size = (mode == TU_CS_MODE_GROW && initial_size < 131072) ? 131072 : initial_size;',
-                  ctxt,
-                  count=1,
-                  flags=re.MULTILINE,
-              )
-              if n_cs:
-                  with open(cs_cc, "w", encoding="utf-8") as f:
-                      f.write(ctxt_new)
-                  print("[APPLIED] Raised minimum TU_CS_MODE_GROW BO size to 128KB in tu_cs.cc.")
+          with open(cs_cc, "r", encoding="utf-8") as f:
+              ctxt = f.read()
+          ctxt_new, n_cs = re.subn(
+              r'(^[ \t]*)cs->next_bo_size\s*=\s*initial_size;',
+              r'\1cs->next_bo_size = (mode == TU_CS_MODE_GROW && initial_size < 131072) ? 131072 : initial_size;',
+              ctxt,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          assert n_cs == 1, "Failed to patch cs->next_bo_size in tu_cs.cc"
+          with open(cs_cc, "w", encoding="utf-8") as f:
+              f.write(ctxt_new)
+          print("[APPLIED] Raised minimum TU_CS_MODE_GROW BO size to 128KB in tu_cs.cc.")
 
-          # --- B. Patch FD735 GPUProps + disable QCTDD08901551 (stsc_ss) & QCTDD08517960 (fs_constlen) ---
+          # --- B. Inspect & tune FD735 in freedreno_devices.py (preserve silicon errata!) ---
           dev_py = "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"
-          if os.path.isfile(dev_py):
-              with open(dev_py, "r", encoding="utf-8") as f:
-                  dtxt = f.read()
+          with open(dev_py, "r", encoding="utf-8") as f:
+              dtxt = f.read()
 
-              fd735_pat = re.compile(
-                  r'(GPUId\(chip_id=0xffff43030B00,\s*name="FD735"\).*?'
-                  r'\[a7xx_base,\s*a7xx_gen2,\s*GPUProps\()([^)]*)(\)\])',
-                  re.DOTALL,
-              )
-              m_fd735 = fd735_pat.search(dtxt)
-              assert m_fd735, "Could not locate FD735 GPUProps block in freedreno_devices.py"
-              extra = (
-                  "enable_tp_ubwc_flag_hint = True, "
-                  "load_inline_uniforms_via_preamble_ldgk = True, "
-                  "load_shader_consts_via_preamble = True, "
-                  "has_gmem_vpc_attr_buf = True, "
-                  "sysmem_vpc_attr_buf_size = 0x20000, "
-                  "gmem_vpc_attr_buf_size = 0xc000, "
-                  "has_generic_clear = True, "
-                  "ubwc_all_formats_compatible = True, "
-                  "QCTDD08901551 = False, "
-                  "QCTDD08517960 = False"
-              )
-              dtxt = dtxt[:m_fd735.start(2)] + extra + dtxt[m_fd735.end(2):]
-              print("[APPLIED] v38 Enabled preamble/VPC/generic_clear/ubwc + disabled QCTDD08901551 (stsc_ss) & QCTDD08517960 (fs_constlen) on FD735.")
+          m_fd735 = re.search(
+              r'(add_gpus\(\s*\[[^\]]*name="FD735"[^\]]*\],\s*A6xxGPUInfo\(\s*CHIP\.A7XX,\s*\[)([^\]]+)(\],)',
+              dtxt,
+              re.DOTALL,
+          )
+          if m_fd735:
+              props_list_str = m_fd735.group(2)
+              # Collect props already set in inherited blocks (a7xx_base, a7xx_gen2, etc.)
+              inherited_text = props_list_str
+              for blk_name in re.findall(r'\b(a7xx_\w+)\b', props_list_str):
+                  m_blk = re.search(rf'{blk_name}\s*=\s*(?:A7XXProps|GPUProps)\s*\((.*?)\n\)', dtxt, re.DOTALL)
+                  if m_blk:
+                      inherited_text += "\n" + m_blk.group(1)
 
-              compile(dtxt, dev_py, "exec")
-              with open(dev_py, "w", encoding="utf-8") as f:
-                  f.write(dtxt)
+              safe_a735_perf_props = {
+                  "load_inline_uniforms_via_preamble_ldgk": "True",
+                  "load_shader_consts_via_preamble": "True",
+              }
+              to_add = [
+                  f"{k} = {v}"
+                  for k, v in safe_a735_perf_props.items()
+                  if re.search(rf'\b{k}\b', dtxt) and not re.search(rf'\b{k}\s*=', inherited_text)
+              ]
+              if to_add:
+                  new_props_str = props_list_str.rstrip() + ", GPUProps(" + ", ".join(to_add) + ")"
+                  dtxt_new = dtxt[:m_fd735.start(2)] + new_props_str + dtxt[m_fd735.end(2):]
+                  compile(dtxt_new, dev_py, "exec")
+                  with open(dev_py, "w", encoding="utf-8") as f:
+                      f.write(dtxt_new)
+                  print(f"[APPLIED] Extended FD735 GPUProps with: {', '.join(to_add)}")
+              else:
+                  print("[INFO] FD735 already inherits all safe A735 preamble/uniform perf props.")
+          else:
+              print("[WARN] FD735 inline props list regex did not match in freedreno_devices.py.")
 
-          # --- C. Cap max_unroll_iterations to 16 in ir3_compiler.c ---
+          # --- C. Keep max_unroll_iterations >= 32 in ir3_compiler.c ---
           comp_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_compiler.c"
-          if os.path.isfile(comp_c):
-              with open(comp_c, "r", encoding="utf-8") as f:
-                  cmtxt = f.read()
-              cmtxt_new, n_unroll = re.subn(
-                  r'(\.max_unroll_iterations\s*=\s*)\d+',
-                  r'\g<1>16',
-                  cmtxt,
-              )
-              if n_unroll:
+          with open(comp_c, "r", encoding="utf-8") as f:
+              cmtxt = f.read()
+          m_unroll = re.search(r'\.max_unroll_iterations\s*=\s*(\d+)', cmtxt)
+          if m_unroll:
+              val = int(m_unroll.group(1))
+              if val < 32:
+                  cmtxt = re.sub(r'(\.max_unroll_iterations\s*=\s*)\d+', r'\g<1>32', cmtxt)
                   with open(comp_c, "w", encoding="utf-8") as f:
-                      f.write(cmtxt_new)
-                  print(f"[APPLIED] Capped max_unroll_iterations = 16 ({n_unroll} place(s)) in ir3_compiler.c.")
+                      f.write(cmtxt)
+                  print(f"[APPLIED] Raised max_unroll_iterations from {val} to 32 in ir3_compiler.c.")
+              else:
+                  print(f"[INFO] max_unroll_iterations is already {val} (>= 32).")
 
-          # --- D. Anisotropic filtering left at stock Mesa behavior (up to 16x) ---
-
-          # --- E. Fragment Shader Fast-Math in ir3_finalize_nir ---
-          nir_h = "wn-drivers/mesa_ref/src/compiler/nir/nir.h"
-          enums_h = "wn-drivers/mesa_ref/src/compiler/shader_enums.h"
-          ir3_nir_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir.c"
-          if os.path.isfile(nir_h) and os.path.isfile(ir3_nir_c):
+          # --- D. Fragment Shader Fast-Math in ir3_optimize_loop (or ir3_finalize_nir fallback) ---
+          if fs_fast_math:
+              nir_h = "wn-drivers/mesa_ref/src/compiler/nir/nir.h"
+              enums_h = "wn-drivers/mesa_ref/src/compiler/shader_enums.h"
+              ir3_nir_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir.c"
               with open(nir_h, "r", encoding="utf-8") as f:
                   nh_txt = f.read()
               eh_txt = ""
@@ -181,17 +197,9 @@ jobs:
                       eh_txt = f.read()
 
               has_fp_math_ctrl = "fp_math_ctrl" in nh_txt
-              has_nir_fp_exact = "nir_fp_exact" in nh_txt
               has_nir_fp_fast_math = "nir_fp_fast_math" in nh_txt
+              has_nir_fp_exact = "nir_fp_exact" in nh_txt
               has_exact_field = bool(re.search(r'\bbool\s+exact\s*;', nh_txt))
-
-              fc_lines = []
-              if "FLOAT_CONTROLS_SIGNED_ZERO_INF_NAN_PRESERVE_FP32" in eh_txt:
-                  fc_lines.append("      s->info.float_controls_execution_mode &= ~FLOAT_CONTROLS_SIGNED_ZERO_INF_NAN_PRESERVE_FP32;")
-              if "FLOAT_CONTROLS_DENORM_PRESERVE_FP32" in eh_txt:
-                  fc_lines.append("      s->info.float_controls_execution_mode &= ~FLOAT_CONTROLS_DENORM_PRESERVE_FP32;")
-              if "FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32" in eh_txt:
-                  fc_lines.append("      s->info.float_controls_execution_mode |= FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;")
 
               alu_stmt = None
               if has_fp_math_ctrl and has_nir_fp_fast_math:
@@ -201,52 +209,56 @@ jobs:
               elif has_exact_field:
                   alu_stmt = "               nir_instr_as_alu(instr)->exact = false;"
 
-              if alu_stmt:
-                  with open(ir3_nir_c, "r", encoding="utf-8") as f:
-                      ir3_txt = f.read()
-                  m_fn = re.search(r'(ir3_finalize_nir\s*\([^)]*\)\s*\{)', ir3_txt)
-                  if m_fn and "a735_fs_fast_math" not in ir3_txt:
-                      inject = (
-                          "\n   /* a735_fs_fast_math: relax strict FP32 math in fragment shaders for FMA/sat folding */\n"
-                          "   if (s->info.stage == MESA_SHADER_FRAGMENT) {\n"
-                          + ("\n".join(fc_lines) + "\n" if fc_lines else "")
-                          + "      nir_foreach_function_impl(impl, s) {\n"
-                          "         nir_foreach_block(block, impl) {\n"
-                          "            nir_foreach_instr(instr, block) {\n"
-                          "               if (instr->type == nir_instr_type_alu) {\n"
-                          + alu_stmt + "\n"
-                          "               }\n"
-                          "            }\n"
-                          "         }\n"
-                          "      }\n"
-                          "   }\n"
-                      )
-                      ir3_txt = ir3_txt[:m_fn.end()] + inject + ir3_txt[m_fn.end():]
-                      with open(ir3_nir_c, "w", encoding="utf-8") as f:
-                          f.write(ir3_txt)
-                      print(f"[APPLIED] Fragment Shader Fast-Math in ir3_nir.c ({alu_stmt.strip()}).")
+              assert alu_stmt is not None, "Could not detect NIR fp_math_ctrl / exact field in nir.h"
 
-          # --- F. UBO range coalescing (gap <= 64 bytes) ---
-          ubo_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c"
-          if os.path.isfile(ubo_c):
-              with open(ubo_c, "r", encoding="utf-8") as f:
-                  ubo_txt = f.read()
-              old_cond = "if (a->start > b->end || a->end < b->start)"
-              new_cond = (
-                  "uint32_t _gap = 0;\n"
-                  "      if (a->end < b->start)\n"
-                  "         _gap = b->start - a->end;\n"
-                  "      else if (b->end < a->start)\n"
-                  "         _gap = a->start - b->end;\n"
-                  "      if (_gap > 64)"
-              )
-              if old_cond in ubo_txt and "_gap" not in ubo_txt:
-                  ubo_txt = ubo_txt.replace(old_cond, new_cond, 1)
-                  with open(ubo_c, "w", encoding="utf-8") as f:
-                      f.write(ubo_txt)
-                  print("[APPLIED] UBO range coalescing (64-byte gap) in ir3_nir_analyze_ubo_ranges.c.")
+              with open(ir3_nir_c, "r", encoding="utf-8") as f:
+                  ir3_txt = f.read()
 
-          # --- G. Isolate WinNative EXTRA_SCRIPT to Android/UBWC patches only ---
+              target_fn = "ir3_optimize_loop"
+              m_fn = re.search(r'\bir3_optimize_loop\s*\([^;{}]*\)\s*\{', ir3_txt, re.DOTALL)
+              if not m_fn:
+                  target_fn = "ir3_finalize_nir"
+                  m_fn = re.search(r'\bir3_finalize_nir\s*\([^;{}]*\)\s*\{', ir3_txt, re.DOTALL)
+              assert m_fn, "Could not locate ir3_optimize_loop or ir3_finalize_nir definition in ir3_nir.c"
+
+              m_param = re.search(r'nir_shader\s*\*\s*(\w+)', m_fn.group(0))
+              s_var = m_param.group(1) if m_param else "s"
+
+              fc_lines = []
+              if "FLOAT_CONTROLS_SIGNED_ZERO_INF_NAN_PRESERVE_FP32" in eh_txt:
+                  fc_lines.append(f"      {s_var}->info.float_controls_execution_mode &= ~FLOAT_CONTROLS_SIGNED_ZERO_INF_NAN_PRESERVE_FP32;")
+              if "FLOAT_CONTROLS_DENORM_PRESERVE_FP32" in eh_txt:
+                  fc_lines.append(f"      {s_var}->info.float_controls_execution_mode &= ~FLOAT_CONTROLS_DENORM_PRESERVE_FP32;")
+              if "FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32" in eh_txt:
+                  fc_lines.append(f"      {s_var}->info.float_controls_execution_mode |= FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;")
+
+              if "a735_fs_fast_math" not in ir3_txt:
+                  inject = (
+                      "\n   /* a735_fs_fast_math: relax strict FP32 in FS BEFORE NIR opt loop */\n"
+                      "   static int strict_fs_math = -1;\n"
+                      "   if (strict_fs_math < 0)\n"
+                      "      strict_fs_math = getenv(\"TU_STRICT_FS_MATH\") ? atoi(getenv(\"TU_STRICT_FS_MATH\")) : 0;\n"
+                      f"   if (!strict_fs_math && {s_var}->info.stage == MESA_SHADER_FRAGMENT) {{\n"
+                      + ("\n".join(fc_lines) + "\n" if fc_lines else "")
+                      + f"      nir_foreach_function_impl(impl, {s_var}) {{\n"
+                      "         nir_foreach_block(block, impl) {\n"
+                      "            nir_foreach_instr(instr, block) {\n"
+                      "               if (instr->type == nir_instr_type_alu) {\n"
+                      + alu_stmt + "\n"
+                      "               }\n"
+                      "            }\n"
+                      "         }\n"
+                      "      }\n"
+                      "   }\n"
+                  )
+                  ir3_txt = ir3_txt[:m_fn.end()] + inject + ir3_txt[m_fn.end():]
+                  if "<stdlib.h>" not in ir3_txt:
+                      ir3_txt = "#include <stdlib.h>\n" + ir3_txt
+                  with open(ir3_nir_c, "w", encoding="utf-8") as f:
+                      f.write(ir3_txt)
+                  print(f"[APPLIED] FS Fast-Math injected at entry of {target_fn}({s_var}) ({alu_stmt.strip()}).")
+
+          # --- E. Isolate WinNative EXTRA_SCRIPT to A735-relevant Android/UBWC patches ---
           wn_sh = "wn-drivers/build_wn_turnip.sh"
           with open(wn_sh, "r", encoding="utf-8") as f:
               txt = f.read()
@@ -263,40 +275,24 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- H. v38: Append hiprio into TU_DEBUG (unlock tu_autotune + GMEM) + force 2G cache ---
-          tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
-          target_cc = None
-          for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
-              p = os.path.join(tu_dir, cand)
-              if os.path.isfile(p):
-                  target_cc = p
-                  break
-          if not target_cc:
-              raise FileNotFoundError(f"No target Turnip .cc file found in {tu_dir}")
-
-          with open(target_cc, "r", encoding="utf-8") as f:
-              ktxt = f.read()
-          if "a735_bake_default_env" not in ktxt:
-              ktxt += """
+          # --- F. Default 2G on-disk shader cache (no placebo TU_DEBUG=hiprio, no PWR_MAX) ---
+          kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
+          if os.path.isfile(kgsl_cc):
+              with open(kgsl_cc, "r", encoding="utf-8") as f:
+                  ktxt = f.read()
+              if "a735_default_shader_cache" not in ktxt:
+                  ktxt += """
           #include <stdlib.h>
-          #include <string>
           __attribute__((constructor))
-          static void a735_bake_default_env(void) {
-              const char *cur = getenv("TU_DEBUG");
-              std::string td = cur ? cur : "";
-              if (td.find("hiprio") == std::string::npos) {
-                  if (!td.empty()) td += ",";
-                  td += "hiprio";
-              }
-              setenv("TU_DEBUG", td.c_str(), 1);
-              setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 1);
+          static void a735_default_shader_cache(void) {
+              setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 0);
           }
           """
-              with open(target_cc, "w", encoding="utf-8") as f:
-                  f.write(ktxt)
-              print(f"[APPLIED] v38 Appended hiprio to TU_DEBUG (tu_autotune active) + forced 2G cache in {target_cc}.")
+                  with open(kgsl_cc, "w", encoding="utf-8") as f:
+                      f.write(ktxt)
+                  print(f"[APPLIED] Default MESA_SHADER_CACHE_MAX_SIZE=2G in {kgsl_cc}.")
 
-          # --- I. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true) ---
+          # --- G. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true) ---
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
@@ -385,32 +381,34 @@ jobs:
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
           print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true.")
 
-          # --- J. v38 Diagnostics: git diff --stat ---
-          print("=== git diff --stat (v38 active patches) ===")
+          # --- H. Diagnostics: git diff --stat ---
+          print("=== git diff --stat (active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
           EOF
 
-      - name: Build & Collect Tuned A735 ZIP
+      - name: Build & Collect Optimized A735 ZIP (Stock Devfreq, Pure Turnip)
         run: |
           export CCACHE_DIR="$HOME/.cache/ccache"
           cd wn-drivers
           export MESA_LOCAL_SRC="$PWD/mesa_ref"
+          # Use 'b' (stock KGSL devfreq — no forced PWR_MAX clock lock)
           export BUILD_VARIANTS="b"
-          export BUILD_VERSION="A735-tuned-v38"
+          export BUILD_VERSION="A735-Opt"
           bash build_wn_turnip.sh
 
           cd ..
           mkdir -p out
-          find . -maxdepth 4 -name "*.zip" -exec cp -v {} out/ \;
-          ls -lh out/
-          if [ -z "$(ls -A out/*.zip 2>/dev/null)" ]; then
+          BUILT_ZIP="$(find . -maxdepth 4 -name "*.zip" | head -n 1)"
+          if [ -z "$BUILT_ZIP" ]; then
             echo "ERROR: No .zip file was produced!"
-            tail -n 80 wn-drivers/build_log_b.txt || true
+            tail -n 80 wn-drivers/build_log_*.txt || true
             exit 1
           fi
+          cp -v "$BUILT_ZIP" out/Turnip-A735-Opt.zip
+          ls -lh out/Turnip-A735-Opt.zip
 
-      - name: Upload Adrenotools A735 Tuned ZIP
+      - name: Upload Adrenotools A735 Optimized ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Turnip-A735-Tuned-v38
-          path: out/*.zip
+          name: Turnip-A735-Opt
+          path: out/Turnip-A735-Opt.zip
