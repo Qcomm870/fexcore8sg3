@@ -384,6 +384,8 @@ jobs:
           # --- H. Diagnostics: git diff --stat ---
           print("=== git diff --stat (active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
+          print("=== Check 0x8e07 register refs in freedreno ===")
+          print(subprocess.run(["git", "-C", "wn-drivers/mesa_ref", "grep", "-n", "-i", "8e07", "--", "src/freedreno/"], capture_output=True, text=True).stdout or "(none found in src/freedreno/)")
           EOF
 
       - name: Build & Collect Optimized A735 ZIP (Stock Devfreq, Pure Turnip)
