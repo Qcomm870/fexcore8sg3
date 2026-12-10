@@ -1,4 +1,4 @@
-name: Build Turnip A735 Shader-Tuned (v37)
+name: Build Turnip A735 Shader-Tuned (v38)
 
 on:
   workflow_dispatch:
@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply v37 A735 optimizations
+      - name: Clone repos & apply v38 A735 optimizations
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -96,7 +96,7 @@ jobs:
             done
           )
 
-          # 2. Apply v37 A735 hardware, QCTDD quirk & env touchpoints
+          # 2. Apply v38 A735 hardware, QCTDD quirk & env touchpoints
           python3 - << 'EOF'
           import os
           import re
@@ -145,13 +145,13 @@ jobs:
                   "QCTDD08517960 = False"
               )
               dtxt = dtxt[:m_fd735.start(2)] + extra + dtxt[m_fd735.end(2):]
-              print("[APPLIED] v37 Enabled preamble/VPC/generic_clear/ubwc + disabled QCTDD08901551 (stsc_ss) & QCTDD08517960 (fs_constlen) on FD735.")
+              print("[APPLIED] v38 Enabled preamble/VPC/generic_clear/ubwc + disabled QCTDD08901551 (stsc_ss) & QCTDD08517960 (fs_constlen) on FD735.")
 
               compile(dtxt, dev_py, "exec")
               with open(dev_py, "w", encoding="utf-8") as f:
                   f.write(dtxt)
 
-          # --- C. Cap max_unroll_iterations to 16 in ir3_compiler.c (restores v35 higher SP occupancy) ---
+          # --- C. Cap max_unroll_iterations to 16 in ir3_compiler.c ---
           comp_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_compiler.c"
           if os.path.isfile(comp_c):
               with open(comp_c, "r", encoding="utf-8") as f:
@@ -263,7 +263,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- H. v37: Append hiprio,sysmem into existing TU_DEBUG + force 2G cache ---
+          # --- H. v38: Append hiprio into TU_DEBUG (unlock tu_autotune + GMEM) + force 2G cache ---
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -288,17 +288,13 @@ jobs:
                   if (!td.empty()) td += ",";
                   td += "hiprio";
               }
-              if (td.find("sysmem") == std::string::npos && td.find("gmem") == std::string::npos) {
-                  if (!td.empty()) td += ",";
-                  td += "sysmem";
-              }
               setenv("TU_DEBUG", td.c_str(), 1);
               setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 1);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"[APPLIED] v37 Appended hiprio,sysmem to TU_DEBUG + forced 2G cache in {target_cc}.")
+              print(f"[APPLIED] v38 Appended hiprio to TU_DEBUG (tu_autotune active) + forced 2G cache in {target_cc}.")
 
           # --- I. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true) ---
           bt_sh = "wn-drivers/build_turnip.sh"
@@ -389,8 +385,8 @@ jobs:
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
           print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true.")
 
-          # --- J. v37 Diagnostics: git diff --stat ---
-          print("=== git diff --stat (v37 active patches) ===")
+          # --- J. v38 Diagnostics: git diff --stat ---
+          print("=== git diff --stat (v38 active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
           EOF
 
@@ -400,7 +396,7 @@ jobs:
           cd wn-drivers
           export MESA_LOCAL_SRC="$PWD/mesa_ref"
           export BUILD_VARIANTS="b"
-          export BUILD_VERSION="A735-tuned-v37"
+          export BUILD_VERSION="A735-tuned-v38"
           bash build_wn_turnip.sh
 
           cd ..
@@ -416,5 +412,5 @@ jobs:
       - name: Upload Adrenotools A735 Tuned ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Turnip-A735-Tuned-v37
+          name: Turnip-A735-Tuned-v38
           path: out/*.zip
