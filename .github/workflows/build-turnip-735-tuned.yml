@@ -121,10 +121,11 @@ jobs:
           assert m_fn, "Could not locate tu6_init_static_regs in tu_cmd_buffer.cc"
           fn_body = m_fn.group(1)
 
-          if "CP_COND_REG_EXEC_0_BR" not in fn_body:
+          if "a735_rb_ccu_cntl_br" not in fn_body:
               fn_new, n_ccu = re.subn(
-                  r'([ \t]*tu_cs_emit_regs\s*\(\s*cs\s*,\s*RB_CCU_CNTL\s*\(\s*A7XX\b[^;]*\)\s*\)\s*;)',
+                  r'([ \t]*tu_cs_emit_regs\s*\(\s*cs\s*,\s*RB_CCU_CNTL\s*\([^;]*?\)\s*\)\s*;)',
                   lambda m: (
+                      "      /* a735_rb_ccu_cntl_br: RB_CCU_CNTL (0x8e07) is PIPE_BR-only under cp_protect */\n"
                       "      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BR);\n"
                       + m.group(1) + "\n"
                       + "      tu_cond_exec_end(cs);"
@@ -133,13 +134,11 @@ jobs:
                   count=1,
                   flags=re.DOTALL,
               )
-              if n_ccu == 1:
-                  cmd_txt = cmd_txt[:m_fn.start(1)] + fn_new + cmd_txt[m_fn.end(1):]
-                  with open(cmd_cc, "w", encoding="utf-8") as f:
-                      f.write(cmd_txt)
-                  print("[APPLIED] Guarded RB_CCU_CNTL(A7XX) in tu6_init_static_regs with PIPE_BR.")
-              else:
-                  print("[WARN] RB_CCU_CNTL(A7XX) pattern not matched in tu6_init_static_regs.")
+              assert n_ccu == 1, f"RB_CCU_CNTL pattern matched {n_ccu} times in tu6_init_static_regs"
+              cmd_txt = cmd_txt[:m_fn.start(1)] + fn_new + cmd_txt[m_fn.end(1):]
+              with open(cmd_cc, "w", encoding="utf-8") as f:
+                  f.write(cmd_txt)
+              print("[APPLIED] Guarded RB_CCU_CNTL in tu6_init_static_regs with PIPE_BR.")
 
           # --- B. 128KB minimum grow BO size in tu_cs_init (reduces BO alloc ioctls) ---
           cs_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cs.cc"
@@ -408,11 +407,11 @@ jobs:
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
           print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true.")
 
-          # --- I. Diagnostics: git diff --stat & tu_cmd_buffer.cc diff ---
+          # --- I. Diagnostics: git diff --stat & RB_CCU_CNTL diff ---
           print("=== git diff --stat (active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
-          print("=== tu_cmd_buffer.cc diff ===")
-          print(subprocess.run(["git", "-C", "wn-drivers/mesa_ref", "diff", "--", "src/freedreno/vulkan/tu_cmd_buffer.cc"], capture_output=True, text=True).stdout[:4000])
+          print("=== tu6_init_static_regs RB_CCU_CNTL diff ===")
+          print(subprocess.run(["git", "-C", "wn-drivers/mesa_ref", "diff", "-U4", "--", "src/freedreno/vulkan/tu_cmd_buffer.cc"], capture_output=True, text=True).stdout[:2500])
           EOF
 
       - name: Build & Collect Optimized A735 ZIP (Stock Devfreq, Pure Turnip)
