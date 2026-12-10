@@ -63,8 +63,8 @@ jobs:
           (
             cd wn-drivers/mesa_ref
 
-            # Stability-first subset: excludes 60-tu-sysmem-wfi-relax, 74-tu-cached-coherent-staging,
-            # and aggressive LRZ bypasses (31, 61, 71) that cause sysmem/coherency faults & GPU resets.
+            # Safe Turnip/IR3 optimization subset (no WFI relax, no cached-coherent staging,
+            # no aggressive LRZ bypasses, and no old IR3 preamble/legalize revert patches).
             for script in \
               30-tu-z-mutable.py \
               62-tu-draw-state-skip-identical.py \
@@ -85,9 +85,7 @@ jobs:
             done
 
             for patch_name in \
-              01-u_gralloc-always-use-ubwc-detection.patch \
-              7c14092ffb50622f78f9c466d92f2a6c0fce71a7.patch \
-              ec5a9a6d86133c45d3e42bd3583ba3ad9572c3a2.patch
+              01-u_gralloc-always-use-ubwc-detection.patch
             do
               if [ -n "${VMAP[$patch_name]:-}" ]; then
                 if git apply --check "${VMAP[$patch_name]}" 2>/dev/null; then
@@ -110,7 +108,40 @@ jobs:
 
           fs_fast_math = os.environ.get("FS_FAST_MATH", "0") == "1"
 
-          # --- A. 128KB minimum grow BO size in tu_cs_init (reduces BO alloc ioctls) ---
+          # --- A. Guard RB_CCU_CNTL (0x8e07) in tu6_init_static_regs to PIPE_BR only (fixes CP AHB bus error 0x10008e07) ---
+          cmd_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cmd_buffer.cc"
+          with open(cmd_cc, "r", encoding="utf-8") as f:
+              cmd_txt = f.read()
+
+          m_fn = re.search(
+              r'(tu6_init_static_regs\s*\([^)]*\)\s*\{.*?\n\})',
+              cmd_txt,
+              re.DOTALL,
+          )
+          assert m_fn, "Could not locate tu6_init_static_regs in tu_cmd_buffer.cc"
+          fn_body = m_fn.group(1)
+
+          if "CP_COND_REG_EXEC_0_BR" not in fn_body:
+              fn_new, n_ccu = re.subn(
+                  r'([ \t]*tu_cs_emit_regs\s*\(\s*cs\s*,\s*RB_CCU_CNTL\s*\(\s*A7XX\b[^;]*\)\s*\)\s*;)',
+                  lambda m: (
+                      "      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BR);\n"
+                      + m.group(1) + "\n"
+                      + "      tu_cond_exec_end(cs);"
+                  ),
+                  fn_body,
+                  count=1,
+                  flags=re.DOTALL,
+              )
+              if n_ccu == 1:
+                  cmd_txt = cmd_txt[:m_fn.start(1)] + fn_new + cmd_txt[m_fn.end(1):]
+                  with open(cmd_cc, "w", encoding="utf-8") as f:
+                      f.write(cmd_txt)
+                  print("[APPLIED] Guarded RB_CCU_CNTL(A7XX) in tu6_init_static_regs with PIPE_BR.")
+              else:
+                  print("[WARN] RB_CCU_CNTL(A7XX) pattern not matched in tu6_init_static_regs.")
+
+          # --- B. 128KB minimum grow BO size in tu_cs_init (reduces BO alloc ioctls) ---
           cs_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cs.cc"
           with open(cs_cc, "r", encoding="utf-8") as f:
               ctxt = f.read()
@@ -126,7 +157,7 @@ jobs:
               f.write(ctxt_new)
           print("[APPLIED] Raised minimum TU_CS_MODE_GROW BO size to 128KB in tu_cs.cc.")
 
-          # --- B. Inspect & tune FD735 in freedreno_devices.py (preserve silicon errata!) ---
+          # --- C. Inspect & tune FD735 in freedreno_devices.py (preserve silicon errata!) ---
           dev_py = "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"
           with open(dev_py, "r", encoding="utf-8") as f:
               dtxt = f.read()
@@ -165,7 +196,7 @@ jobs:
           else:
               print("[WARN] FD735 inline props list regex did not match in freedreno_devices.py.")
 
-          # --- C. Keep max_unroll_iterations >= 32 in ir3_compiler.c ---
+          # --- D. Keep max_unroll_iterations >= 32 in ir3_compiler.c ---
           comp_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_compiler.c"
           with open(comp_c, "r", encoding="utf-8") as f:
               cmtxt = f.read()
@@ -180,7 +211,7 @@ jobs:
               else:
                   print(f"[INFO] max_unroll_iterations is already {val} (>= 32).")
 
-          # --- D. Optional Fragment Shader Fast-Math (off by default for stability) ---
+          # --- E. Optional Fragment Shader Fast-Math (off by default for stability) ---
           if fs_fast_math:
               nir_h = "wn-drivers/mesa_ref/src/compiler/nir/nir.h"
               enums_h = "wn-drivers/mesa_ref/src/compiler/shader_enums.h"
@@ -256,7 +287,7 @@ jobs:
           else:
               print("[INFO] FS Fast-Math disabled (strict IEEE FP32 for maximum stability).")
 
-          # --- E. Isolate WinNative EXTRA_SCRIPT to A735-relevant Android/UBWC patches ---
+          # --- F. Isolate WinNative EXTRA_SCRIPT to A735-relevant Android/UBWC patches ---
           wn_sh = "wn-drivers/build_wn_turnip.sh"
           with open(wn_sh, "r", encoding="utf-8") as f:
               txt = f.read()
@@ -273,7 +304,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- F. Default 2G on-disk shader cache (no placebo TU_DEBUG=hiprio, no PWR_MAX) ---
+          # --- G. Default 2G on-disk shader cache (no placebo TU_DEBUG=hiprio, no PWR_MAX) ---
           kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
           if os.path.isfile(kgsl_cc):
               with open(kgsl_cc, "r", encoding="utf-8") as f:
@@ -290,7 +321,7 @@ jobs:
                       f.write(ktxt)
                   print(f"[APPLIED] Default MESA_SHADER_CACHE_MAX_SIZE=2G in {kgsl_cc}.")
 
-          # --- G. Inject stable NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true) ---
+          # --- H. Inject stable NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true) ---
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
@@ -377,13 +408,11 @@ jobs:
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
           print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true.")
 
-          # --- H. Diagnostics: git diff --stat & RB_CCU_CNTL (0x8e07) caller context ---
+          # --- I. Diagnostics: git diff --stat & tu_cmd_buffer.cc diff ---
           print("=== git diff --stat (active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
-          print("=== tu6_init_static_regs callers ===")
-          print(subprocess.run(["git", "-C", "wn-drivers/mesa_ref", "grep", "-n", "-C", "8", "tu6_init_static_regs", "--", "src/freedreno/vulkan/"], capture_output=True, text=True).stdout)
-          print("=== CP_COND_REG_EXEC_0_BR / PIPE_BR usage ===")
-          print(subprocess.run(["git", "-C", "wn-drivers/mesa_ref", "grep", "-n", "-C", "3", "-E", "CP_COND_REG_EXEC_0_BR|PIPE_BR", "--", "src/freedreno/vulkan/"], capture_output=True, text=True).stdout[:4000])
+          print("=== tu_cmd_buffer.cc diff ===")
+          print(subprocess.run(["git", "-C", "wn-drivers/mesa_ref", "diff", "--", "src/freedreno/vulkan/tu_cmd_buffer.cc"], capture_output=True, text=True).stdout[:4000])
           EOF
 
       - name: Build & Collect Optimized A735 ZIP (Stock Devfreq, Pure Turnip)
