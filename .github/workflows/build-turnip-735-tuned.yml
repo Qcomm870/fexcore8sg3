@@ -108,37 +108,57 @@ jobs:
 
           fs_fast_math = os.environ.get("FS_FAST_MATH", "0") == "1"
 
-          # --- A. Guard RB_CCU_CNTL (0x8e07) in tu6_init_static_regs to PIPE_BR only (fixes CP AHB bus error 0x10008e07) ---
-          cmd_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cmd_buffer.cc"
-          with open(cmd_cc, "r", encoding="utf-8") as f:
-              cmd_txt = f.read()
+          # --- A. Guard ALL unguarded RB_CCU_CNTL (0x8e07) emissions in src/freedreno/vulkan/ to PIPE_BR only ---
+          import glob
 
-          m_fn = re.search(
-              r'(tu6_init_static_regs\s*\([^)]*\)\s*\{.*?\n\})',
-              cmd_txt,
-              re.DOTALL,
+          vk_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
+          ccu_pat = re.compile(
+              r'^([ \t]*)(tu_cs_emit_regs\s*\(\s*([^,]+?)\s*,\s*RB_CCU_CNTL\s*\([^;]*?\)\s*\)\s*;)',
+              re.MULTILINE | re.DOTALL,
           )
-          assert m_fn, "Could not locate tu6_init_static_regs in tu_cmd_buffer.cc"
-          fn_body = m_fn.group(1)
+          total_ccu_patched = 0
+          for fpath in sorted(glob.glob(os.path.join(vk_dir, "**", "*.cc"), recursive=True)):
+              with open(fpath, "r", encoding="utf-8") as f:
+                  ftxt = f.read()
+              if "RB_CCU_CNTL" not in ftxt:
+                  continue
 
-          if "a735_rb_ccu_cntl_br" not in fn_body:
-              fn_new, n_ccu = re.subn(
-                  r'([ \t]*tu_cs_emit_regs\s*\(\s*cs\s*,\s*RB_CCU_CNTL\s*\([^;]*?\)\s*\)\s*;)',
-                  lambda m: (
-                      "      /* a735_rb_ccu_cntl_br: RB_CCU_CNTL (0x8e07) is PIPE_BR-only under cp_protect */\n"
-                      "      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BR);\n"
-                      + m.group(1) + "\n"
-                      + "      tu_cond_exec_end(cs);"
-                  ),
-                  fn_body,
-                  count=1,
-                  flags=re.DOTALL,
-              )
-              assert n_ccu == 1, f"RB_CCU_CNTL pattern matched {n_ccu} times in tu6_init_static_regs"
-              cmd_txt = cmd_txt[:m_fn.start(1)] + fn_new + cmd_txt[m_fn.end(1):]
-              with open(cmd_cc, "w", encoding="utf-8") as f:
-                  f.write(cmd_txt)
-              print("[APPLIED] Guarded RB_CCU_CNTL in tu6_init_static_regs with PIPE_BR.")
+              out_parts = []
+              last = 0
+              patched_here = 0
+              for m in ccu_pat.finditer(ftxt):
+                  prefix = ftxt[last:m.start()]
+                  # Skip if already patched with our marker
+                  if "a735_rb_ccu_cntl_br" in ftxt[max(0, m.start() - 250):m.start()]:
+                      continue
+                  # Check recent tu_cond_exec_start/end balance to avoid illegal nested cond_exec
+                  recent = ftxt[max(0, m.start() - 2500):m.start()]
+                  starts = len(re.findall(r'\btu_cond_exec_start\s*\(', recent))
+                  ends = len(re.findall(r'\btu_cond_exec_end\s*\(', recent))
+                  if starts > ends:
+                      print(f"[INFO] {os.path.basename(fpath)}:{ftxt[:m.start()].count(chr(10))+1} RB_CCU_CNTL already inside tu_cond_exec_start, skipping wrap.")
+                      continue
+                  indent = m.group(1)
+                  stmt = m.group(2)
+                  cs_expr = m.group(3).strip()
+                  wrapped = (
+                      f"{indent}/* a735_rb_ccu_cntl_br: RB_CCU_CNTL (0x8e07) is PIPE_BR-only under cp_protect */\n"
+                      f"{indent}tu_cond_exec_start({cs_expr}, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BR);\n"
+                      f"{indent}{stmt}\n"
+                      f"{indent}tu_cond_exec_end({cs_expr});"
+                  )
+                  out_parts.append(prefix + wrapped)
+                  last = m.end()
+                  patched_here += 1
+
+              if patched_here:
+                  out_parts.append(ftxt[last:])
+                  with open(fpath, "w", encoding="utf-8") as f:
+                      f.write("".join(out_parts))
+                  total_ccu_patched += patched_here
+                  print(f"[APPLIED] Guarded {patched_here} RB_CCU_CNTL site(s) in {os.path.relpath(fpath, 'wn-drivers/mesa_ref')} with PIPE_BR.")
+
+          assert total_ccu_patched >= 1, "Expected at least 1 RB_CCU_CNTL site to be guarded in src/freedreno/vulkan/"
 
           # --- B. 128KB minimum grow BO size in tu_cs_init (reduces BO alloc ioctls) ---
           cs_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cs.cc"
@@ -313,7 +333,7 @@ jobs:
           #include <stdlib.h>
           __attribute__((constructor))
           static void a735_default_shader_cache(void) {
-              setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 0);
+              setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 1);
           }
           """
                   with open(kgsl_cc, "w", encoding="utf-8") as f:
@@ -410,6 +430,8 @@ jobs:
           # --- I. Diagnostics: git diff --stat & RB_CCU_CNTL diff ---
           print("=== git diff --stat (active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
+          print("=== All RB_CCU_CNTL sites in src/freedreno/vulkan ===")
+          print(subprocess.run(["grep", "-rn", "-C", "2", "RB_CCU_CNTL", "wn-drivers/mesa_ref/src/freedreno/vulkan/"], capture_output=True, text=True).stdout[:3000])
           print("=== tu6_init_static_regs RB_CCU_CNTL diff ===")
           print(subprocess.run(["git", "-C", "wn-drivers/mesa_ref", "diff", "-U4", "--", "src/freedreno/vulkan/tu_cmd_buffer.cc"], capture_output=True, text=True).stdout[:2500])
           EOF
