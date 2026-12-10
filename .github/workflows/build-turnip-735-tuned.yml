@@ -385,7 +385,7 @@ jobs:
           print("=== git diff --stat (active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
           print("=== Check RB_CCU_CNTL (0x8e07) writes in Turnip ===")
-          print(subprocess.run(["git", "-C", "wn-drivers/mesa_ref", "grep", "-n", "-C", "4", "RB_CCU_CNTL", "--", "src/freedreno/vulkan/"], capture_output=True, text=True).stdout or "(none found)")
+          print(subprocess.run(["sed", "-n", "2220,2310p", "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cmd_buffer.cc"], capture_output=True, text=True).stdout)
           print("=== Check 60-tu-sysmem-wfi-relax.py diff ===")
           print(subprocess.run(["git", "-C", "wn-drivers/mesa_ref", "diff", "--", "src/freedreno/vulkan/tu_cmd_buffer.cc", "src/freedreno/vulkan/tu_clear_blit.cc"], capture_output=True, text=True).stdout[:6000])
           EOF
