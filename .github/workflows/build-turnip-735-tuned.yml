@@ -10,7 +10,7 @@ on:
       fs_fast_math:
         description: 'Relax FS FP32 math in ir3_optimize_loop (1 = enabled, 0 = strict IEEE)'
         required: true
-        default: '1'
+        default: '0'
 
 jobs:
   build:
@@ -37,7 +37,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply pure Turnip/IR3 A735 optimizations
+      - name: Clone repos & apply stable Turnip/IR3 A735 optimizations
         env:
           FS_FAST_MATH: ${{ github.event.inputs.fs_fast_math }}
         run: |
@@ -63,17 +63,14 @@ jobs:
           (
             cd wn-drivers/mesa_ref
 
+            # Stability-first subset: excludes 60-tu-sysmem-wfi-relax, 74-tu-cached-coherent-staging,
+            # and aggressive LRZ bypasses (31, 61, 71) that cause sysmem/coherency faults & GPU resets.
             for script in \
               30-tu-z-mutable.py \
-              31-tu-z-lrz-rescue.py \
-              60-tu-sysmem-wfi-relax.py \
-              61-tu-lrz-fs-sideeffects-no-invalidate.py \
               62-tu-draw-state-skip-identical.py \
               63-ir3-sched-prefer-lower-live.py \
               65-tu-z-shader-cache.py \
-              71-tu-lrz-no-sticky-stencil-disable.py \
               73-tu-vb-dedup.py \
-              74-tu-cached-coherent-staging.py \
               75-tu-sample-shading-gate.py
             do
               if [ -n "${VMAP[$script]:-}" ]; then
@@ -111,7 +108,7 @@ jobs:
           import re
           import subprocess
 
-          fs_fast_math = os.environ.get("FS_FAST_MATH", "1") == "1"
+          fs_fast_math = os.environ.get("FS_FAST_MATH", "0") == "1"
 
           # --- A. 128KB minimum grow BO size in tu_cs_init (reduces BO alloc ioctls) ---
           cs_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cs.cc"
@@ -141,7 +138,6 @@ jobs:
           )
           if m_fd735:
               props_list_str = m_fd735.group(2)
-              # Collect props already set in inherited blocks (a7xx_base, a7xx_gen2, etc.)
               inherited_text = props_list_str
               for blk_name in re.findall(r'\b(a7xx_\w+)\b', props_list_str):
                   m_blk = re.search(rf'{blk_name}\s*=\s*(?:A7XXProps|GPUProps)\s*\((.*?)\n\)', dtxt, re.DOTALL)
@@ -184,7 +180,7 @@ jobs:
               else:
                   print(f"[INFO] max_unroll_iterations is already {val} (>= 32).")
 
-          # --- D. Fragment Shader Fast-Math in ir3_optimize_loop (or ir3_finalize_nir fallback) ---
+          # --- D. Optional Fragment Shader Fast-Math (off by default for stability) ---
           if fs_fast_math:
               nir_h = "wn-drivers/mesa_ref/src/compiler/nir/nir.h"
               enums_h = "wn-drivers/mesa_ref/src/compiler/shader_enums.h"
@@ -257,6 +253,8 @@ jobs:
                   with open(ir3_nir_c, "w", encoding="utf-8") as f:
                       f.write(ir3_txt)
                   print(f"[APPLIED] FS Fast-Math injected at entry of {target_fn}({s_var}) ({alu_stmt.strip()}).")
+          else:
+              print("[INFO] FS Fast-Math disabled (strict IEEE FP32 for maximum stability).")
 
           # --- E. Isolate WinNative EXTRA_SCRIPT to A735-relevant Android/UBWC patches ---
           wn_sh = "wn-drivers/build_wn_turnip.sh"
@@ -292,7 +290,7 @@ jobs:
                       f.write(ktxt)
                   print(f"[APPLIED] Default MESA_SHADER_CACHE_MAX_SIZE=2G in {kgsl_cc}.")
 
-          # --- G. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true) ---
+          # --- G. Inject stable NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true) ---
           bt_sh = "wn-drivers/build_turnip.sh"
           with open(bt_sh, "r", encoding="utf-8") as f:
               btxt = f.read()
@@ -303,10 +301,8 @@ jobs:
               "-flto=thin",
               "-fno-plt",
               "-fno-semantic-interposition",
-              "-fno-stack-protector",
               "-fomit-frame-pointer",
               "-fno-math-errno",
-              "-ffp-contract=fast",
               "-falign-functions=32",
               "-ffunction-sections",
               "-fdata-sections",
@@ -381,13 +377,13 @@ jobs:
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
           print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true.")
 
-          # --- H. Diagnostics: git diff --stat ---
+          # --- H. Diagnostics: git diff --stat & RB_CCU_CNTL (0x8e07) caller context ---
           print("=== git diff --stat (active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
-          print("=== Check RB_CCU_CNTL (0x8e07) writes in Turnip ===")
-          print(subprocess.run(["sed", "-n", "2220,2310p", "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cmd_buffer.cc"], capture_output=True, text=True).stdout)
-          print("=== Check 60-tu-sysmem-wfi-relax.py diff ===")
-          print(subprocess.run(["git", "-C", "wn-drivers/mesa_ref", "diff", "--", "src/freedreno/vulkan/tu_cmd_buffer.cc", "src/freedreno/vulkan/tu_clear_blit.cc"], capture_output=True, text=True).stdout[:6000])
+          print("=== tu6_init_static_regs callers ===")
+          print(subprocess.run(["git", "-C", "wn-drivers/mesa_ref", "grep", "-n", "-C", "8", "tu6_init_static_regs", "--", "src/freedreno/vulkan/"], capture_output=True, text=True).stdout)
+          print("=== CP_COND_REG_EXEC_0_BR / PIPE_BR usage ===")
+          print(subprocess.run(["git", "-C", "wn-drivers/mesa_ref", "grep", "-n", "-C", "3", "-E", "CP_COND_REG_EXEC_0_BR|PIPE_BR", "--", "src/freedreno/vulkan/"], capture_output=True, text=True).stdout[:4000])
           EOF
 
       - name: Build & Collect Optimized A735 ZIP (Stock Devfreq, Pure Turnip)
