@@ -1,4 +1,4 @@
-name: Build Turnip A735 Shader-Tuned (v34)
+name: Build Turnip A735 Shader-Tuned (v35)
 
 on:
   workflow_dispatch:
@@ -33,7 +33,7 @@ jobs:
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache
 
-      - name: Clone repos & apply v34 A735 optimizations
+      - name: Clone repos & apply v35 A735 optimizations
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -96,7 +96,7 @@ jobs:
             done
           )
 
-          # 2. Apply v34 A735 hardware, shader & memory touchpoints
+          # 2. Apply v35 A735 hardware, shader & env touchpoints
           python3 - << 'EOF'
           import os
           import re
@@ -119,7 +119,7 @@ jobs:
                       f.write(ctxt_new)
                   print("[APPLIED] Raised minimum TU_CS_MODE_GROW BO size to 128KB in tu_cs.cc.")
 
-          # --- B. Patch FD735 GPUProps directly in freedreno_devices.py ---
+          # --- B. Patch FD735 GPUProps & quirks in freedreno_devices.py ---
           dev_py = "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"
           if os.path.isfile(dev_py):
               with open(dev_py, "r", encoding="utf-8") as f:
@@ -147,16 +147,20 @@ jobs:
                       dtxt = dtxt[:m_fd735.start(2)] + extra + dtxt[m_fd735.end(2):]
                       print("[APPLIED] Enabled preamble/VPC/generic_clear/ubwc_all_formats props on FD735 in freedreno_devices.py.")
 
-              # v34: Disable FD735 shader quirks (stsc_duplication_quirk, fs_must_have_non_zero_constlen_quirk)
-              # in a7xx_735 / FD735 block to match lighter a7xx_gen2 (A732) shader emission
+              # v35: Disable FD735 shader quirks in both A7XXProps and new quirks=[...] list
               q_changed = 0
-              for qname in ("stsc_duplication_quirk", "fs_must_have_non_zero_constlen_quirk"):
-                  m_735_blk = re.search(r'(a7xx_735\s*=\s*A7XXProps\([^)]*\))', dtxt, re.DOTALL)
-                  if m_735_blk and qname in m_735_blk.group(1):
-                      blk_new = re.sub(rf'\b{qname}\s*=\s*True', f'{qname} = False', m_735_blk.group(1))
-                      if blk_new != m_735_blk.group(1):
-                          dtxt = dtxt[:m_735_blk.start(1)] + blk_new + dtxt[m_735_blk.end(1):]
-                          q_changed += 1
+              quirks_to_drop = ("stsc_duplication_quirk", "fs_must_have_non_zero_constlen_quirk")
+
+              m_735_blk = re.search(r'(a7xx_735\s*=\s*A7XXProps\([^)]*\))', dtxt, re.DOTALL)
+              if m_735_blk:
+                  blk = m_735_blk.group(1)
+                  blk_new = blk
+                  for qname in quirks_to_drop:
+                      blk_new = re.sub(rf'\b{qname}\s*=\s*True', f'{qname} = False', blk_new)
+                  if blk_new != blk:
+                      dtxt = dtxt[:m_735_blk.start(1)] + blk_new + dtxt[m_735_blk.end(1):]
+                      q_changed += 1
+
               anchor_735 = re.search(r'GPUId\(chip_id=0xffff43030B00,\s*name="FD735"\)', dtxt)
               if anchor_735:
                   end_735 = dtxt.find("add_gpus(", anchor_735.end())
@@ -164,13 +168,18 @@ jobs:
                       end_735 = len(dtxt)
                   blk_735 = dtxt[anchor_735.end():end_735]
                   blk_new = blk_735
-                  for qname in ("stsc_duplication_quirk", "fs_must_have_non_zero_constlen_quirk"):
+                  for qname in quirks_to_drop:
                       blk_new = re.sub(rf'\b{qname}\s*=\s*True', f'{qname} = False', blk_new)
+                      blk_new = re.sub(rf'^\s*["\']?{qname}["\']?\s*,?\s*\n', '', blk_new, flags=re.MULTILINE)
+                      blk_new = re.sub(rf',?\s*["\']?{qname}["\']?', '', blk_new)
                   if blk_new != blk_735:
                       dtxt = dtxt[:anchor_735.end()] + blk_new + dtxt[end_735:]
                       q_changed += 1
+
               if q_changed:
-                  print(f"[APPLIED] v34 Disabled FD735 shader quirks ({q_changed} place(s)) in freedreno_devices.py.")
+                  print(f"[APPLIED] v35 Disabled FD735 shader quirks ({q_changed} block(s)) in freedreno_devices.py.")
+              else:
+                  print("[INFO] FD735 shader quirks not present in freedreno_devices.py (check Mesa quirk layout).")
 
               compile(dtxt, dev_py, "exec")
               with open(dev_py, "w", encoding="utf-8") as f:
@@ -191,26 +200,7 @@ jobs:
                       f.write(cmtxt_new)
                   print(f"[APPLIED] Capped max_unroll_iterations = 16 ({n_unroll} place(s)) in ir3_compiler.c.")
 
-          # --- D. v34: Cap maxAnisotropy to 2.0f in tu_sampler.cc (cuts DDR AF bandwidth in sysmem while keeping AF) ---
-          samp_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_sampler.cc"
-          if os.path.isfile(samp_cc):
-              with open(samp_cc, "r", encoding="utf-8") as f:
-                  stxt = f.read()
-              stxt_new, n_af = re.subn(
-                  r'pCreateInfo->anisotropyEnable\s*\?\s*pCreateInfo->maxAnisotropy\s*:\s*1\.0f',
-                  r'pCreateInfo->anisotropyEnable ? MIN2(pCreateInfo->maxAnisotropy, 2.0f) : 1.0f',
-                  stxt,
-              )
-              if n_af == 0:
-                  stxt_new, n_af = re.subn(
-                      r'(?<!MIN2\()\bpCreateInfo->maxAnisotropy\b',
-                      r'MIN2(pCreateInfo->maxAnisotropy, 2.0f)',
-                      stxt,
-                  )
-              if n_af:
-                  with open(samp_cc, "w", encoding="utf-8") as f:
-                      f.write(stxt_new)
-                  print(f"[APPLIED] v34 Capped maxAnisotropy to 2.0f ({n_af} place(s)) in tu_sampler.cc.")
+          # --- D. Anisotropic filtering left at stock Mesa behavior (up to 16x) ---
 
           # --- E. Fragment Shader Fast-Math in ir3_finalize_nir ---
           nir_h = "wn-drivers/mesa_ref/src/compiler/nir/nir.h"
@@ -307,7 +297,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- H. v34: Bake TU_DEBUG=hiprio,sysmem + 2G cache (activates 31-lrz-rescue & 60-sysmem-wfi-relax) ---
+          # --- H. v35: Append hiprio,sysmem into existing TU_DEBUG (Winlator sets TU_DEBUG=noconform) + force 2G cache ---
           tu_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
           target_cc = None
           for cand in ("tu_knl_kgsl.cc", "tu_device.cc", "tu_knl.cc"):
@@ -323,15 +313,26 @@ jobs:
           if "a735_bake_default_env" not in ktxt:
               ktxt += """
           #include <stdlib.h>
+          #include <string>
           __attribute__((constructor))
           static void a735_bake_default_env(void) {
-              setenv("TU_DEBUG", "hiprio,sysmem", 0);
-              setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 0);
+              const char *cur = getenv("TU_DEBUG");
+              std::string td = cur ? cur : "";
+              if (td.find("hiprio") == std::string::npos) {
+                  if (!td.empty()) td += ",";
+                  td += "hiprio";
+              }
+              if (td.find("sysmem") == std::string::npos && td.find("gmem") == std::string::npos) {
+                  if (!td.empty()) td += ",";
+                  td += "sysmem";
+              }
+              setenv("TU_DEBUG", td.c_str(), 1);
+              setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 1);
           }
           """
               with open(target_cc, "w", encoding="utf-8") as f:
                   f.write(ktxt)
-              print(f"[APPLIED] v34 Baked TU_DEBUG=hiprio,sysmem + 2G cache into {target_cc}.")
+              print(f"[APPLIED] v35 Appended hiprio,sysmem to TU_DEBUG + forced 2G cache in {target_cc}.")
 
           # --- I. Inject NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector) ---
           bt_sh = "wn-drivers/build_turnip.sh"
@@ -422,8 +423,8 @@ jobs:
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
           print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + no-stack-protector + align-functions=32.")
 
-          # --- J. v34 Diagnostics: git diff --stat ---
-          print("=== git diff --stat (v34 active patches) ===")
+          # --- J. v35 Diagnostics: git diff --stat ---
+          print("=== git diff --stat (v35 active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
           EOF
 
@@ -433,7 +434,7 @@ jobs:
           cd wn-drivers
           export MESA_LOCAL_SRC="$PWD/mesa_ref"
           export BUILD_VARIANTS="b"
-          export BUILD_VERSION="A735-tuned-v34"
+          export BUILD_VERSION="A735-tuned-v35"
           bash build_wn_turnip.sh
 
           cd ..
@@ -449,5 +450,5 @@ jobs:
       - name: Upload Adrenotools A735 Tuned ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Turnip-A735-Tuned-v34
+          name: Turnip-A735-Tuned-v35
           path: out/*.zip
