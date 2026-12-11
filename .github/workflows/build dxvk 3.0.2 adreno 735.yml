@@ -38,7 +38,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             ca-certificates curl xz-utils git build-essential \
-            python3 pkg-config zstd meson ninja-build wget unzip ccache
+            python3 pkg-config zstd meson ninja-build wget unzip ccache patch
 
       - name: Get week key for glslang cache
         id: date
@@ -102,21 +102,34 @@ jobs:
         if: inputs.enable_gplasync == true
         run: |
           REF="${{ inputs.dxvk_ref }}"
+          VER="${REF#v}"
+          MAJOR_MINOR="$(echo "$VER" | awk -F. '{print $1"."$2}')"
           CUSTOM_URL="${{ inputs.gplasync_patch_url }}"
           BASE_RAW="https://gitlab.com/Ph42oN/dxvk-gplasync/-/raw/main/patches"
 
+          download_patch() {
+            curl -fsSL "$1" -o gplasync.patch
+          }
+
           if [ -n "$CUSTOM_URL" ]; then
-            PATCH_URL="$CUSTOM_URL"
+            echo "Fetching custom gplasync patch: $CUSTOM_URL"
+            download_patch "$CUSTOM_URL"
           elif [ "$REF" = "master" ]; then
-            PATCH_URL="${BASE_RAW}/dxvk-gplasync-master.patch"
+            echo "Fetching gplasync master patch"
+            download_patch "${BASE_RAW}/dxvk-gplasync-master.patch"
           else
-            PATCH_URL="${BASE_RAW}/dxvk-gplasync-${REF}-1.patch"
+            if download_patch "${BASE_RAW}/dxvk-gplasync-${VER}-1.patch"; then
+              echo "Fetched dxvk-gplasync-${VER}-1.patch"
+            elif download_patch "${BASE_RAW}/dxvk-gplasync-${MAJOR_MINOR}-1.patch"; then
+              echo "Fetched fallback dxvk-gplasync-${MAJOR_MINOR}-1.patch"
+            else
+              echo "Error: no matching gplasync patch found for ${REF} (${VER} / ${MAJOR_MINOR})"
+              exit 1
+            fi
           fi
 
-          echo "Fetching gplasync patch: $PATCH_URL"
-          curl -fsSL "$PATCH_URL" -o gplasync.patch
           cd dxvk-src
-          git apply --3way ../gplasync.patch
+          patch -p1 --fuzz=3 < ../gplasync.patch
 
       - name: Apply local patches (patches/*.patch)
         run: |
@@ -145,7 +158,7 @@ jobs:
 
           [built-in options]
           c_args = ['-O3', '-mcpu=cortex-a720', '-flto=thin', '-ffunction-sections', '-fdata-sections']
-          cpp_args = ['-O3', '-mcpu=cortex-a720', '-flto=thin', '-ffunction-sections', '-fdata-sections', '-include', 'new']
+          cpp_args = ['-O3', '-mcpu=cortex-a720', '-flto=thin', '-ffunction-sections', '-fdata-sections', '-include', 'new', '-include', 'algorithm']
           c_link_args = ['-flto=thin', '-Wl,-mllvm,-mcpu=cortex-a720', '-Wl,--gc-sections', '-Wl,--icf=safe', '-static', '-static-libgcc']
           cpp_link_args = ['-flto=thin', '-Wl,-mllvm,-mcpu=cortex-a720', '-Wl,--gc-sections', '-Wl,--icf=safe', '-static', '-static-libgcc', '-static-libstdc++']
 
