@@ -137,28 +137,28 @@ jobs:
           meson setup build-arm64ec dxvk-src \
             --cross-file cross-arm64ec.txt \
             --buildtype=release \
-            --prefix="${PWD}/dxvk-out-arm64ec" \
-            --strip \
+            --prefix="$GITHUB_WORKSPACE/dxvk-out-arm64ec" \
+            -Dstrip=true \
             -Denable_d3d8=true \
             -Denable_d3d9=true \
             -Denable_d3d10=true \
             -Denable_d3d11=true \
-            -Denable_dxgi=true \
-            -Denable_tests=false
-          ninja -C build-arm64ec install -j"$(nproc)"
+            -Denable_dxgi=true
+          ninja -C build-arm64ec -j"$(nproc)"
+          meson install -C build-arm64ec --no-rebuild
 
           meson setup build-x86 dxvk-src \
             --cross-file cross-x86.txt \
             --buildtype=release \
-            --prefix="${PWD}/dxvk-out-x86" \
-            --strip \
+            --prefix="$GITHUB_WORKSPACE/dxvk-out-x86" \
+            -Dstrip=true \
             -Denable_d3d8=true \
             -Denable_d3d9=true \
             -Denable_d3d10=true \
             -Denable_d3d11=true \
-            -Denable_dxgi=true \
-            -Denable_tests=false
-          ninja -C build-x86 install -j"$(nproc)"
+            -Denable_dxgi=true
+          ninja -C build-x86 -j"$(nproc)"
+          meson install -C build-x86 --no-rebuild
 
           ccache -s
 
