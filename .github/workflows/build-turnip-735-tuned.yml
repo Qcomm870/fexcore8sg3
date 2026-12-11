@@ -534,6 +534,10 @@ jobs:
           export CCACHE_DIR="$HOME/.cache/ccache"
           cd wn-drivers
           export MESA_LOCAL_SRC="$PWD/mesa_ref"
+          # Commit all local A735 patches so build_wn_turnip.sh git clone picks them up
+          git -C "$MESA_LOCAL_SRC" add -A
+          git -C "$MESA_LOCAL_SRC" -c user.name="turnip-ci" -c user.email="ci@local" commit -m "Apply A735 optimizations and trace" --allow-empty
+          git -C "$MESA_LOCAL_SRC" log -1 --stat
           # Use 'b' (stock KGSL devfreq — no forced PWR_MAX clock lock)
           export BUILD_VARIANTS="b"
           export BUILD_VERSION="A735-Opt"
