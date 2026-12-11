@@ -92,13 +92,13 @@ jobs:
                   f.write(cmd_txt)
               print("[APPLIED] Disabled RB_CCU_CNTL(A7XX) write in tu6_init_static_regs (fixes 0x10008e07 AHB bus error).")
 
-          # --- B. 128KB minimum grow BO size in tu_cs_init (reduces BO alloc ioctls) ---
+          # --- B. 256KB minimum grow BO size in tu_cs_init (reduces BO alloc ioctls) ---
           cs_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cs.cc"
           with open(cs_cc, "r", encoding="utf-8") as f:
               ctxt = f.read()
           ctxt_new, n_cs = re.subn(
               r'(^[ \t]*)cs->next_bo_size\s*=\s*initial_size;',
-              r'\1cs->next_bo_size = (mode == TU_CS_MODE_GROW && initial_size < 131072) ? 131072 : initial_size;',
+              r'\1cs->next_bo_size = (mode == TU_CS_MODE_GROW && initial_size < 262144) ? 262144 : initial_size;',
               ctxt,
               count=1,
               flags=re.MULTILINE,
@@ -106,7 +106,7 @@ jobs:
           assert n_cs == 1, "Failed to patch cs->next_bo_size in tu_cs.cc"
           with open(cs_cc, "w", encoding="utf-8") as f:
               f.write(ctxt_new)
-          print("[APPLIED] Raised minimum TU_CS_MODE_GROW BO size to 128KB in tu_cs.cc.")
+          print("[APPLIED] Raised minimum TU_CS_MODE_GROW BO size to 256KB in tu_cs.cc.")
 
           # --- C. Inspect & tune FD735 in freedreno_devices.py (preserve silicon errata!) ---
           dev_py = "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"
@@ -255,7 +255,7 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- G. Default 2G on-disk shader cache (no placebo TU_DEBUG=hiprio, no PWR_MAX) ---
+          # --- G. Default 2G shader cache + profiled autotuner (overwrite=0 respects container env) ---
           kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
           if os.path.isfile(kgsl_cc):
               with open(kgsl_cc, "r", encoding="utf-8") as f:
@@ -265,12 +265,14 @@ jobs:
           #include <stdlib.h>
           __attribute__((constructor))
           static void a735_default_shader_cache(void) {
-              setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 1);
+              setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
+              setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 0);
+              setenv("TU_AUTOTUNE_ALGO", "profiled", 0);
           }
           """
                   with open(kgsl_cc, "w", encoding="utf-8") as f:
                       f.write(ktxt)
-                  print(f"[APPLIED] Default MESA_SHADER_CACHE_MAX_SIZE=2G in {kgsl_cc}.")
+                  print(f"[APPLIED] Default shader cache (2G) and TU_AUTOTUNE_ALGO=profiled in {kgsl_cc}.")
 
           # --- H. Inject stable NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true) ---
           bt_sh = "wn-drivers/build_turnip.sh"
@@ -285,6 +287,7 @@ jobs:
               "-fno-semantic-interposition",
               "-fomit-frame-pointer",
               "-fno-math-errno",
+              "-fno-trapping-math",
               "-falign-functions=32",
               "-ffunction-sections",
               "-fdata-sections",
@@ -370,16 +373,15 @@ jobs:
               if "tu_a735_gmem_cnt" not in qtxt:
                   hdr_inc = '#include <inttypes.h>\n#include <stdlib.h>\n#include "util/log.h"\n#include "util/os_time.h"\n'
                   cnt_def = (
-                      'extern "C" { uint64_t tu_a735_gmem_cnt = 0; uint64_t tu_a735_sysmem_cnt = 0; '
+                      'extern "C" { int tu_a735_trace_enabled = 0; uint64_t tu_a735_gmem_cnt = 0; uint64_t tu_a735_sysmem_cnt = 0; '
                       'uint64_t tu_a735_cs_grow_cnt = 0; uint64_t tu_a735_sub_cnt = 0; }\n'
+                      '__attribute__((constructor)) static void tu_a735_init_trace(void) {\n'
+                      '   const char *e = getenv("TU_A735_TRACE");\n'
+                      '   tu_a735_trace_enabled = (e && e[0] == \'1\') ? 1 : 0;\n'
+                      '}\n'
                       'extern "C" void tu_a735_maybe_log(void);\n'
-            'extern "C" void tu_a735_maybe_log(void) {\n'
-                      '   static int a735_tr = -1;\n'
-                      '   if (__builtin_expect(a735_tr < 0, 0)) {\n'
-                      '      const char *e = getenv("TU_A735_TRACE");\n'
-                      '      a735_tr = (e && e[0] == \'1\') ? 1 : 0;\n'
-                      '   }\n'
-                      '   if (__builtin_expect(a735_tr == 1, 0)) {\n'
+                      'extern "C" void tu_a735_maybe_log(void) {\n'
+                      '   if (__builtin_expect(tu_a735_trace_enabled, 0)) {\n'
                       '      static uint64_t last_ns = 0;\n'
                       '      uint64_t s = __atomic_add_fetch(&tu_a735_sub_cnt, 1, __ATOMIC_RELAXED);\n'
                       '      int64_t now = os_time_get_nano();\n'
@@ -444,10 +446,10 @@ jobs:
                   m_rb = re.search(rf'({fn_name}\s*\([^)]*\)\s*\{{)', cmd_txt, re.DOTALL)
                   if m_rb:
                       extra_call = "" if submit_hooked else "\n   tu_a735_maybe_log();"
-                      cmd_txt = cmd_txt[:m_rb.end()] + f'\n   __atomic_fetch_add(&{var_name}, 1, __ATOMIC_RELAXED);' + extra_call + cmd_txt[m_rb.end():]
+                      cmd_txt = cmd_txt[:m_rb.end()] + f'\n   if (__builtin_expect(tu_a735_trace_enabled, 0)) __atomic_fetch_add(&{var_name}, 1, __ATOMIC_RELAXED);' + extra_call + cmd_txt[m_rb.end():]
                       cmd_changed = True
               if cmd_changed:
-                  cmd_txt = '#include <stdint.h>\nextern "C" { extern uint64_t tu_a735_gmem_cnt; extern uint64_t tu_a735_sysmem_cnt; void tu_a735_maybe_log(void); }\n' + cmd_txt
+                  cmd_txt = '#include <stdint.h>\nextern "C" { extern int tu_a735_trace_enabled; extern uint64_t tu_a735_gmem_cnt; extern uint64_t tu_a735_sysmem_cnt; void tu_a735_maybe_log(void); }\n' + cmd_txt
                   with open(cmd_cc, "w", encoding="utf-8") as f:
                       f.write(cmd_txt)
                   print(f"[APPLIED] TU_A735_TRACE GMEM/Sysmem pass counters in tu_cmd_buffer.cc (periodic_hook={not submit_hooked}).")
@@ -457,7 +459,7 @@ jobs:
           if "tu_a735_cs_grow_cnt" not in ctxt:
               m_cg = re.search(r'(tu_cs_add_bo\s*\([^)]*\)\s*\{)', ctxt, re.DOTALL)
               if m_cg:
-                  ctxt = '#include <stdint.h>\nextern "C" { extern uint64_t tu_a735_cs_grow_cnt; }\n' + ctxt[:m_cg.end()] + '\n   __atomic_fetch_add(&tu_a735_cs_grow_cnt, 1, __ATOMIC_RELAXED);' + ctxt[m_cg.end():]
+                  ctxt = '#include <stdint.h>\nextern "C" { extern int tu_a735_trace_enabled; extern uint64_t tu_a735_cs_grow_cnt; }\n' + ctxt[:m_cg.end()] + '\n   if (__builtin_expect(tu_a735_trace_enabled, 0)) __atomic_fetch_add(&tu_a735_cs_grow_cnt, 1, __ATOMIC_RELAXED);' + ctxt[m_cg.end():]
                   with open(cs_cc, "w", encoding="utf-8") as f:
                       f.write(ctxt)
                   print("[APPLIED] TU_A735_TRACE CS grow counter in tu_cs.cc.")
@@ -470,7 +472,7 @@ jobs:
           print("=== tu6_init_static_regs RB_CCU_CNTL diff ===")
           print(subprocess.run(["git", "-C", "wn-drivers/mesa_ref", "diff", "-U4", "--", "src/freedreno/vulkan/tu_cmd_buffer.cc"], capture_output=True, text=True).stdout[:2500])
           print("=== 0x8e07 & RB_CCU_CACHE_CNTL in src/freedreno ===")
-          print(subprocess.run(["grep", "-rn", "-E", "0x8e07|RB_CCU_CACHE_CNTL", "wn-drivers/mesa_ref/src/freedreno/registers/", "wn-drivers/mesa_ref/src/freedreno/vulkan/"], capture_output=True, text=True).stdout[:3000])
+          print(subprocess.run(["grep", "-rn", "-E", "0x8e07|0x8e01|RB_CCU_CACHE_CNTL", "wn-drivers/mesa_ref/src/freedreno/registers/", "wn-drivers/mesa_ref/src/freedreno/vulkan/"], capture_output=True, text=True).stdout[:3000])
           print("=== FD735 entry in freedreno_devices.py ===")
           print(subprocess.run(["grep", "-n", "-C", "8", "FD735", "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"], capture_output=True, text=True).stdout[:2000])
 
