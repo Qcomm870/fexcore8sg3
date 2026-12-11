@@ -528,6 +528,34 @@ jobs:
           print(subprocess.run(["grep", "-rn", "-E", "0x8e07|RB_CCU_CACHE_CNTL", "wn-drivers/mesa_ref/src/freedreno/registers/", "wn-drivers/mesa_ref/src/freedreno/vulkan/"], capture_output=True, text=True).stdout[:3000])
           print("=== FD735 entry in freedreno_devices.py ===")
           print(subprocess.run(["grep", "-n", "-C", "8", "FD735", "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"], capture_output=True, text=True).stdout[:2000])
+
+          print("=== use_sysmem_rendering (tu_cmd_buffer.cc) ===")
+          with open(cmd_cc, "r", encoding="utf-8") as f:
+              c_lines = f.readlines()
+          for idx, line in enumerate(c_lines):
+              if "use_sysmem_rendering(" in line:
+                  print("".join(c_lines[idx:idx+110]))
+                  break
+
+          at_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_autotune.cc"
+          if os.path.isfile(at_cc):
+              print("=== tu_autotune_use_bypass (tu_autotune.cc) ===")
+              with open(at_cc, "r", encoding="utf-8") as f:
+                  a_lines = f.readlines()
+              for idx, line in enumerate(a_lines):
+                  if "tu_autotune_use_bypass(" in line:
+                      print("".join(a_lines[max(0, idx-35):idx+110]))
+                      break
+
+          print("=== WinNative balance/perf patches & MAINTENANCE ===")
+          for pf in ["wn-drivers/patches/apply_balance_variant.py", "wn-drivers/patches/apply_perf_variant.py", "wn-drivers/MAINTENANCE.md"]:
+              if os.path.isfile(pf):
+                  print(f"--- {pf} ---")
+                  with open(pf, "r", encoding="utf-8") as f:
+                      print(f.read()[:3500])
+
+          print("=== All Vauzi patches list ===")
+          print(subprocess.run(["find", "vauzi-patches", "vauzi-710", "-maxdepth", "3", "-type", "f"], capture_output=True, text=True).stdout[:3000])
           EOF
 
       - name: Build & Collect Optimized A735 ZIP (Stock Devfreq, Pure Turnip)
