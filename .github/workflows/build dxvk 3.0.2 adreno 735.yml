@@ -4,21 +4,20 @@ on:
   workflow_dispatch:
     inputs:
       dxvk_ref:
-        description: 'Тег или ветка doitsujin/dxvk'
+        description: "Тег или ветка doitsujin/dxvk (например, v3.0.2 или master)"
         required: true
-        default: 'v3.0.2'
+        default: "v3.0.2"
       enable_gplasync:
-        description: 'Применить патч dxvk-gplasync'
+        description: "Применить патч dxvk-gplasync"
         type: boolean
         required: true
         default: true
 
-env:
-  CCACHE_DIR: ${{ github.workspace }}/.ccache
-
 jobs:
   build-arm64ec:
     runs-on: ubuntu-24.04
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
 
     steps:
       - name: Checkout repository (patches)
@@ -28,7 +27,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: doitsujin/dxvk
-          ref: ${{ inputs.dxvk_ref || 'v3.0.2' }}
+          ref: ${{ inputs.dxvk_ref }}
           path: dxvk-src
           submodules: recursive
 
@@ -38,7 +37,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             meson ninja-build glslang-tools ccache pkg-config \
-            curl jq xz-utils patch git
+            curl jq xz-utils zstd patch git
 
       - name: Install latest LLVM-MinGW
         run: |
@@ -56,7 +55,7 @@ jobs:
       - name: Cache ccache
         uses: actions/cache@v4
         with:
-          path: ${{ env.CCACHE_DIR }}
+          path: ${{ github.workspace }}/.ccache
           key: ccache-arm64ec-${{ inputs.dxvk_ref }}-${{ github.sha }}
           restore-keys: |
             ccache-arm64ec-${{ inputs.dxvk_ref }}-
@@ -102,7 +101,7 @@ jobs:
           strip = 'arm64ec-w64-mingw32-strip'
           windres = 'arm64ec-w64-mingw32-windres'
           dlltool = 'arm64ec-w64-mingw32-dlltool'
-          pkgconfig = 'pkg-config'
+          pkg-config = 'pkg-config'
 
           [properties]
           needs_exe_wrapper = true
@@ -136,13 +135,44 @@ jobs:
           meson install -C build-arm64ec --no-rebuild
           ccache -s
 
-      - name: Package DLLs
+      - name: Package WCP (Winlator ARM64EC)
         run: |
-          mkdir -p release-dlls
-          find dxvk-out -type f -name '*.dll' -exec cp -v {} release-dlls/ \;
+          REF="${{ inputs.dxvk_ref }}"
+          VER="${REF#v}"
+          if [ "${{ inputs.enable_gplasync }}" = "true" ]; then
+            SUFFIX="gplasync-arm64ec-a735"
+          else
+            SUFFIX="arm64ec-a735"
+          fi
+          VERSION_NAME="${VER}-${SUFFIX}"
+          WCP_NAME="dxvk-${VERSION_NAME}.wcp"
 
-      - name: Upload artifact
+          rm -rf wcp-pkg
+          mkdir -p wcp-pkg/system32
+          find dxvk-out -type f -name '*.dll' -exec cp -v {} wcp-pkg/system32/ \;
+
+          cat << EOF > wcp-pkg/profile.json
+          {
+            "type": "DXVK",
+            "versionName": "${VERSION_NAME}",
+            "versionCode": 0,
+            "description": "Custom DXVK ARM64EC for Adreno 735 (Turnip-KGSL)",
+            "files": [
+              { "source": "system32/d3d8.dll", "target": "\${system32}/d3d8.dll" },
+              { "source": "system32/d3d9.dll", "target": "\${system32}/d3d9.dll" },
+              { "source": "system32/d3d10core.dll", "target": "\${system32}/d3d10core.dll" },
+              { "source": "system32/d3d11.dll", "target": "\${system32}/d3d11.dll" },
+              { "source": "system32/dxgi.dll", "target": "\${system32}/dxgi.dll" }
+            ]
+          }
+          EOF
+
+          (cd wcp-pkg && ZSTD_CLEVEL=19 tar --zstd -cf "../${WCP_NAME}" profile.json system32)
+          echo "WCP_NAME=${WCP_NAME}" >> "$GITHUB_ENV"
+          ls -lh "${WCP_NAME}"
+
+      - name: Upload WCP artifact
         uses: actions/upload-artifact@v4
         with:
           name: dxvk-arm64ec-a735-${{ inputs.dxvk_ref }}
-          path: release-dlls/*.dll
+          path: ${{ env.WCP_NAME }}
