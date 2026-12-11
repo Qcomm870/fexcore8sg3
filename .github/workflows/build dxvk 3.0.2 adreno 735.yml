@@ -1,237 +1,317 @@
-name: Build DXVK ARM64EC (Adreno 735 / Turnip-KGSL)
+name: Build DXVK ARM64EC (Adreno 735)
 
 on:
   workflow_dispatch:
     inputs:
       dxvk_ref:
-        description: 'Тег или ветка doitsujin/dxvk (например, v3.0.2 или master)'
+        description: 'DXVK tag or commit'
         required: true
         default: 'v3.0.2'
+        type: string
       enable_gplasync:
-        description: 'Применить патч dxvk-gplasync'
-        type: boolean
+        description: 'Apply Ph42oN dxvk-gplasync patch'
         required: true
         default: true
+        type: boolean
       enable_binsem:
-        description: 'Применить патч binsem (DXVK_DISABLE_TIMELINE_SEMAPHORES=1)'
-        type: boolean
+        description: 'Apply binary semaphore patch (DXVK_DISABLE_TIMELINE_SEMAPHORES=1)'
         required: true
         default: true
+        type: boolean
+      enable_a735_memory_defaults:
+        description: 'Bake A735 UMA/tiler/cachedDynamicResources defaults into DXVK'
+        required: true
+        default: true
+        type: boolean
+      enable_relaxed_barriers:
+        description: 'Bake d3d11.relaxedBarriers=True by default'
+        required: true
+        default: true
+        type: boolean
+      default_max_tess_factor:
+        description: 'Default d3d11.maxTessFactor (0 = game default, 8 = lighter tessellation)'
+        required: true
+        default: '0'
+        type: string
 
-env:
-  CCACHE_DIR: ${{ github.workspace }}/.ccache
-  LLVM_MINGW_TAG: '20251104'
+permissions:
+  contents: write
 
 jobs:
-  build-arm64ec:
+  build-wcp:
     runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository (patches)
         uses: actions/checkout@v4
+        with:
+          path: repo
 
       - name: Checkout doitsujin/dxvk
         uses: actions/checkout@v4
         with:
           repository: doitsujin/dxvk
           ref: ${{ inputs.dxvk_ref }}
-          path: dxvk-src
           submodules: recursive
+          path: dxvk
 
       - name: Install build dependencies
         run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list || true
           sudo apt-get update
-          sudo apt-get install -y meson ninja-build glslang-tools ccache zstd tar curl xz-utils patch pkg-config
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build glslang-tools zstd jq curl ca-certificates python3 xz-utils
 
-      - name: Cache LLVM-MinGW
-        id: cache-llvm
-        uses: actions/cache@v4
-        with:
-          path: /opt/llvm-mingw
-          key: llvm-mingw-${{ env.LLVM_MINGW_TAG }}-ubuntu22
-
-      - name: Install LLVM-MinGW
+      - name: Install LLVM-MinGW (20251104)
         run: |
-          if [ ! -d "/opt/llvm-mingw/bin" ]; then
-            curl -L "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/llvm-mingw-${LLVM_MINGW_TAG}-ucrt-ubuntu-22.04-x86_64.tar.xz" -o llvm-mingw.tar.xz
-            sudo mkdir -p /opt/llvm-mingw
-            sudo tar -xf llvm-mingw.tar.xz -C /opt/llvm-mingw --strip-components=1
-            rm -f llvm-mingw.tar.xz
-          fi
-          echo "/opt/llvm-mingw/bin" >> "$GITHUB_PATH"
-
-      - name: Cache ccache
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ccache-ec-x86-${{ env.LLVM_MINGW_TAG }}-${{ inputs.dxvk_ref }}-${{ github.sha }}
-          restore-keys: |
-            ccache-ec-x86-${{ env.LLVM_MINGW_TAG }}-${{ inputs.dxvk_ref }}-
-            ccache-ec-x86-${{ env.LLVM_MINGW_TAG }}-
+          LLVM_MINGW_TAG="20251104"
+          ARCHIVE="llvm-mingw-${LLVM_MINGW_TAG}-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          curl -fL --retry 3 \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/${ARCHIVE}" \
+            -o "/tmp/${ARCHIVE}"
+          tar -xf "/tmp/${ARCHIVE}" -C /opt
+          rm -f "/tmp/${ARCHIVE}"
+          LLVM_DIR="/opt/llvm-mingw-${LLVM_MINGW_TAG}-ucrt-ubuntu-22.04-x86_64"
+          echo "${LLVM_DIR}/bin" >> "$GITHUB_PATH"
 
       - name: Apply dxvk-gplasync patch
         if: ${{ inputs.enable_gplasync }}
-        working-directory: dxvk-src
+        working-directory: dxvk
         run: |
-          VER="${{ inputs.dxvk_ref }}"
-          VER="${VER#v}"
-          BASE_URL="https://gitlab.com/Ph42oN/dxvk-gplasync/-/raw/main/patches"
-          if curl -fsSL "${BASE_URL}/dxvk-gplasync-${VER}.patch" -o gplasync.patch; then
-            echo "Downloaded dxvk-gplasync-${VER}.patch"
-          else
-            LATEST_PATCH=$(curl -fsSL "https://gitlab.com/api/v4/projects/Ph42oN%2Fdxvk-gplasync/repository/tree?path=patches&per_page=100" \
-              | grep -oE 'dxvk-gplasync-[0-9]+\.[0-9]+(-[0-9]+)?\.patch' | sort -V | tail -n 1)
-            echo "Fallback to latest patch: ${LATEST_PATCH}"
-            curl -fsSL "${BASE_URL}/${LATEST_PATCH}" -o gplasync.patch
-          fi
-          patch -p1 --forward --fuzz=3 -i gplasync.patch
-          rm -f gplasync.patch
+          set -euo pipefail
+          curl -fL --retry 3 \
+            "https://gitlab.com/Ph42oN/dxvk-gplasync/-/raw/main/patches/dxvk-gplasync-master.patch" \
+            -o /tmp/gplasync.patch || \
+          curl -fL --retry 3 \
+            "https://gitlab.com/Ph42oN/dxvk-gplasync/-/raw/main/patches/dxvk-gplasync-v2.6.patch" \
+            -o /tmp/gplasync.patch
+          git apply --3way /tmp/gplasync.patch || patch -p1 --forward < /tmp/gplasync.patch
 
-      - name: Apply binsem patch
+      - name: Apply binary semaphores patch
         if: ${{ inputs.enable_binsem }}
-        working-directory: dxvk-src
+        working-directory: dxvk
         run: |
-          curl -fsSL "https://raw.githubusercontent.com/The412Banner/Nightlies/main/patches/dxvk-binary-semaphores.patch" -o binsem.patch
-          patch -p1 --forward --fuzz=3 -i binsem.patch
-          rm -f binsem.patch
+          set -euo pipefail
+          curl -fL --retry 3 \
+            "https://raw.githubusercontent.com/The412Banner/Nightlies/main/patches/dxvk-binary-semaphores.patch" \
+            -o /tmp/binsem.patch
+          git apply --3way /tmp/binsem.patch || patch -p1 --forward < /tmp/binsem.patch
 
       - name: Apply custom local patches
-        working-directory: dxvk-src
+        working-directory: dxvk
         run: |
-          if [ -d "../patches" ] && compgen -G "../patches/*.patch" > /dev/null; then
-            for p in ../patches/*.patch; do
+          set -euo pipefail
+          if [ -d "../repo/patches" ] && compgen -G "../repo/patches/*.patch" > /dev/null; then
+            for p in ../repo/patches/*.patch; do
               echo "Applying $p..."
-              git apply --check "$p" && git apply "$p" || patch -p1 --forward -i "$p"
+              git apply --3way "$p"
             done
           else
-            echo "No custom patches found in patches/, skipping."
+            echo "No local patches found in repo/patches/"
           fi
 
-      - name: Generate Meson cross-files (ARM64EC + x86)
+      - name: Bake Adreno 735 memory & config defaults
+        working-directory: dxvk
+        env:
+          ENABLE_MEM_DEFAULTS: ${{ inputs.enable_a735_memory_defaults }}
+          ENABLE_RELAXED_BARRIERS: ${{ inputs.enable_relaxed_barriers }}
+          DEFAULT_MAX_TESS: ${{ inputs.default_max_tess_factor }}
         run: |
-          cat << 'EOF' > cross-arm64ec.txt
+          python3 - << 'EOF'
+          import os
+          import re
+          from pathlib import Path
+
+          enable_mem = os.environ["ENABLE_MEM_DEFAULTS"] == "true"
+          enable_relaxed = os.environ["ENABLE_RELAXED_BARRIERS"] == "true"
+          max_tess = int(os.environ.get("DEFAULT_MAX_TESS", "0") or "0")
+
+          def replace_option_default(path: Path, key: str, new_default_fn):
+              text = path.read_text(encoding="utf-8")
+              pattern = re.compile(
+                  r'(config\.getOption<([^>]+)>\(\s*"' + re.escape(key) + r'"\s*,\s*)([^)]+)(\))'
+              )
+              match = pattern.search(text)
+              if not match:
+                  raise RuntimeError(f"Option '{key}' not found in {path}")
+              opt_type = match.group(2).strip()
+              old_default = match.group(3).strip()
+              new_default = new_default_fn(opt_type, old_default)
+              updated = pattern.sub(rf'\g<1>{new_default}\g<4>', text, count=1)
+              path.write_text(updated, encoding="utf-8")
+              print(f"[PATCHED] {path}: {key} ({opt_type}) {old_default} -> {new_default}")
+
+          if enable_mem:
+              replace_option_default(
+                  Path("src/dxvk/dxvk_options.cpp"),
+                  "dxvk.tilerMode",
+                  lambda t, _: "Tristate::True" if "Tristate" in t else "true",
+              )
+              replace_option_default(
+                  Path("src/dxvk/dxvk_options.cpp"),
+                  "dxvk.numCompilerThreads",
+                  lambda t, _: "2",
+              )
+              replace_option_default(
+                  Path("src/dxgi/dxgi_options.cpp"),
+                  "dxgi.emulateUMA",
+                  lambda t, _: "Tristate::True" if "Tristate" in t else "true",
+              )
+              replace_option_default(
+                  Path("src/d3d11/d3d11_options.cpp"),
+                  "d3d11.cachedDynamicResources",
+                  lambda t, _: 'std::string("a")',
+              )
+
+          if enable_relaxed:
+              replace_option_default(
+                  Path("src/d3d11/d3d11_options.cpp"),
+                  "d3d11.relaxedBarriers",
+                  lambda t, _: "Tristate::True" if "Tristate" in t else "true",
+              )
+
+          if max_tess > 0:
+              replace_option_default(
+                  Path("src/d3d11/d3d11_options.cpp"),
+                  "d3d11.maxTessFactor",
+                  lambda t, _: str(max_tess),
+              )
+          EOF
+          git diff -- src/dxvk/dxvk_options.cpp src/dxgi/dxgi_options.cpp src/d3d11/d3d11_options.cpp
+
+      - name: Generate Meson cross files (ARM64EC + x86)
+        run: |
+          cat << 'EOF' > /tmp/cross-arm64ec.txt
           [binaries]
-          c = ['ccache', 'arm64ec-w64-mingw32-clang']
-          cpp = ['ccache', 'arm64ec-w64-mingw32-clang++']
+          c = 'arm64ec-w64-mingw32-clang'
+          cpp = 'arm64ec-w64-mingw32-clang++'
           ar = 'llvm-ar'
           strip = 'llvm-strip'
-          windres = 'arm64ec-w64-mingw32-windres'
           widl = 'arm64ec-w64-mingw32-widl'
-          pkg-config = 'pkg-config'
-
-          [built-in options]
-          c_args = ['-march=armv8.2-a+dotprod+fp16']
-          cpp_args = ['-march=armv8.2-a+dotprod+fp16']
 
           [host_machine]
           system = 'windows'
           cpu_family = 'aarch64'
           cpu = 'aarch64'
           endian = 'little'
-          EOF
-
-          cat << 'EOF' > cross-x86.txt
-          [binaries]
-          c = ['ccache', 'i686-w64-mingw32-clang']
-          cpp = ['ccache', 'i686-w64-mingw32-clang++']
-          ar = 'llvm-ar'
-          strip = 'llvm-strip'
-          windres = 'i686-w64-mingw32-windres'
-          widl = 'i686-w64-mingw32-widl'
-          pkg-config = 'pkg-config'
 
           [built-in options]
-          c_args = ['-msse2']
-          cpp_args = ['-msse2']
+          c_args = ['-O3', '-march=armv8.2-a+dotprod+fp16', '-pipe']
+          cpp_args = ['-O3', '-march=armv8.2-a+dotprod+fp16', '-pipe']
+          EOF
+
+          cat << 'EOF' > /tmp/cross-x86.txt
+          [binaries]
+          c = 'i686-w64-mingw32-clang'
+          cpp = 'i686-w64-mingw32-clang++'
+          ar = 'llvm-ar'
+          strip = 'llvm-strip'
+          widl = 'i686-w64-mingw32-widl'
 
           [host_machine]
           system = 'windows'
           cpu_family = 'x86'
           cpu = 'i686'
           endian = 'little'
+
+          [built-in options]
+          c_args = ['-O3', '-march=pentium4', '-mtune=generic', '-pipe']
+          cpp_args = ['-O3', '-march=pentium4', '-mtune=generic', '-pipe']
           EOF
 
-      - name: Configure and build DXVK (ARM64EC + x86)
+      - name: Build DXVK (ARM64EC - system32)
         run: |
-          meson setup build-arm64ec dxvk-src \
-            --cross-file cross-arm64ec.txt \
+          meson setup build-arm64ec dxvk \
+            --cross-file /tmp/cross-arm64ec.txt \
             --buildtype=release \
-            --prefix="$GITHUB_WORKSPACE/dxvk-out-arm64ec" \
             -Dstrip=true \
-            -Denable_d3d8=true \
-            -Denable_d3d9=true \
-            -Denable_d3d10=true \
-            -Denable_d3d11=true \
-            -Denable_dxgi=true
+            --prefix=/tmp/out-arm64ec
           ninja -C build-arm64ec -j"$(nproc)"
-          meson install -C build-arm64ec --no-rebuild
+          ninja -C build-arm64ec install
 
-          meson setup build-x86 dxvk-src \
-            --cross-file cross-x86.txt \
-            --buildtype=release \
-            --prefix="$GITHUB_WORKSPACE/dxvk-out-x86" \
-            -Dstrip=true \
-            -Denable_d3d8=true \
-            -Denable_d3d9=true \
-            -Denable_d3d10=true \
-            -Denable_d3d11=true \
-            -Denable_dxgi=true
-          ninja -C build-x86 -j"$(nproc)"
-          meson install -C build-x86 --no-rebuild
-
-          ccache -s
-
-      - name: Package WCP for Winlator
+      - name: Build DXVK (x86 - syswow64)
         run: |
-          REF="${{ inputs.dxvk_ref }}"
-          VER="${REF#v}"
-          SUFFIX=""
-          if [ "${{ inputs.enable_binsem }}" = "true" ]; then
-            SUFFIX="binsem-"
-          fi
-          if [ "${{ inputs.enable_gplasync }}" = "true" ]; then
-            SUFFIX="${SUFFIX}gplasync-"
-          fi
-          SUFFIX="${SUFFIX}arm64ec-a735"
-          VERSION_NAME="${VER}-${SUFFIX}"
-          WCP_NAME="dxvk-${VERSION_NAME}.wcp"
+          meson setup build-x86 dxvk \
+            --cross-file /tmp/cross-x86.txt \
+            --buildtype=release \
+            -Dstrip=true \
+            --prefix=/tmp/out-x86
+          ninja -C build-x86 -j"$(nproc)"
+          ninja -C build-x86 install
 
-          rm -rf wcp-pkg
-          mkdir -p wcp-pkg/system32 wcp-pkg/syswow64
-          find dxvk-out-arm64ec -type f -name '*.dll' -exec cp -v {} wcp-pkg/system32/ \;
-          find dxvk-out-x86 -type f -name '*.dll' -exec cp -v {} wcp-pkg/syswow64/ \;
+      - name: Package .wcp for Winlator Bionic
+        run: |
+          set -euo pipefail
+          PKG_DIR="/tmp/wcp-pkg"
+          mkdir -p "${PKG_DIR}/system32" "${PKG_DIR}/syswow64"
 
-          llvm-strip --strip-all wcp-pkg/system32/*.dll
-          llvm-strip --strip-all wcp-pkg/syswow64/*.dll
+          for dll in d3d8.dll d3d9.dll d3d10core.dll d3d11.dll dxgi.dll; do
+            cp "/tmp/out-arm64ec/bin/${dll}" "${PKG_DIR}/system32/${dll}"
+            cp "/tmp/out-x86/bin/${dll}" "${PKG_DIR}/syswow64/${dll}"
+          done
 
-          cat << EOF > wcp-pkg/profile.json
+          llvm-strip --strip-all "${PKG_DIR}/system32/"*.dll "${PKG_DIR}/syswow64/"*.dll
+
+          VER_NAME="${{ inputs.dxvk_ref }}-a735-arm64ec"
+          cat << EOF > "${PKG_DIR}/profile.json"
           {
             "type": "DXVK",
-            "versionName": "${VERSION_NAME}",
-            "versionCode": 0,
-            "description": "Custom DXVK ARM64EC + x86 for Adreno 735 (Turnip-KGSL)",
+            "versionName": "${VER_NAME}",
+            "versionCode": 1,
+            "description": "Custom DXVK ${VER_NAME} (ARM64EC + x86, A735 UMA/Tiler/CachedMem)",
             "files": [
-              { "source": "system32/d3d8.dll", "target": "\${system32}/d3d8.dll" },
-              { "source": "system32/d3d9.dll", "target": "\${system32}/d3d9.dll" },
-              { "source": "system32/d3d10core.dll", "target": "\${system32}/d3d10core.dll" },
-              { "source": "system32/d3d11.dll", "target": "\${system32}/d3d11.dll" },
-              { "source": "system32/dxgi.dll", "target": "\${system32}/dxgi.dll" },
-              { "source": "syswow64/d3d8.dll", "target": "\${syswow64}/d3d8.dll" },
-              { "source": "syswow64/d3d9.dll", "target": "\${syswow64}/d3d9.dll" },
-              { "source": "syswow64/d3d10core.dll", "target": "\${syswow64}/d3d10core.dll" },
-              { "source": "syswow64/d3d11.dll", "target": "\${syswow64}/d3d11.dll" },
-              { "source": "syswow64/dxgi.dll", "target": "\${syswow64}/dxgi.dll" }
+              {
+                "source": "system32/d3d8.dll",
+                "target": "\${system32}/d3d8.dll"
+              },
+              {
+                "source": "system32/d3d9.dll",
+                "target": "\${system32}/d3d9.dll"
+              },
+              {
+                "source": "system32/d3d10core.dll",
+                "target": "\${system32}/d3d10core.dll"
+              },
+              {
+                "source": "system32/d3d11.dll",
+                "target": "\${system32}/d3d11.dll"
+              },
+              {
+                "source": "system32/dxgi.dll",
+                "target": "\${system32}/dxgi.dll"
+              },
+              {
+                "source": "syswow64/d3d8.dll",
+                "target": "\${syswow64}/d3d8.dll"
+              },
+              {
+                "source": "syswow64/d3d9.dll",
+                "target": "\${syswow64}/d3d9.dll"
+              },
+              {
+                "source": "syswow64/d3d10core.dll",
+                "target": "\${syswow64}/d3d10core.dll"
+              },
+              {
+                "source": "syswow64/d3d11.dll",
+                "target": "\${syswow64}/d3d11.dll"
+              },
+              {
+                "source": "syswow64/dxgi.dll",
+                "target": "\${syswow64}/dxgi.dll"
+              }
             ]
           }
           EOF
 
-          (cd wcp-pkg && ZSTD_CLEVEL=19 tar --zstd -cf "../${WCP_NAME}" profile.json system32 syswow64)
-          echo "WCP_NAME=${WCP_NAME}" >> "$GITHUB_ENV"
-          ls -lh "${WCP_NAME}"
+          jq . "${PKG_DIR}/profile.json" > /dev/null
+          mkdir -p /tmp/release
+          OUT_WCP="/tmp/release/dxvk-${VER_NAME}.wcp"
+          ZSTD_CLEVEL=19 tar --zstd -cf "${OUT_WCP}" -C "${PKG_DIR}" .
+          ls -lh "${OUT_WCP}"
 
-      - name: Upload WCP artifact
+      - name: Upload .wcp artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dxvk-arm64ec-a735-${{ inputs.dxvk_ref }}
-          path: ${{ env.WCP_NAME }}
+          name: dxvk-${{ inputs.dxvk_ref }}-a735-arm64ec-wcp
+          path: /tmp/release/*.wcp
