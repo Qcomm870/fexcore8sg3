@@ -192,6 +192,7 @@ jobs:
           cpp = 'arm64ec-w64-mingw32-clang++'
           ar = 'llvm-ar'
           strip = 'llvm-strip'
+          windres = 'arm64ec-w64-mingw32-windres'
           widl = 'arm64ec-w64-mingw32-widl'
 
           [host_machine]
@@ -211,6 +212,7 @@ jobs:
           cpp = 'i686-w64-mingw32-clang++'
           ar = 'llvm-ar'
           strip = 'llvm-strip'
+          windres = 'i686-w64-mingw32-windres'
           widl = 'i686-w64-mingw32-widl'
 
           [host_machine]
