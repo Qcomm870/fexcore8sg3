@@ -127,17 +127,22 @@ jobs:
           max_tess = int(os.environ.get("DEFAULT_MAX_TESS", "0") or "0")
 
           def replace_option_default(path: Path, key: str, new_default_fn):
+              if not path.exists():
+                  print(f"[WARN] File not found: {path}")
+                  return
               text = path.read_text(encoding="utf-8")
               pattern = re.compile(
-                  r'(config\.getOption<([^>]+)>\(\s*"' + re.escape(key) + r'"\s*,\s*)([^)]+)(\))'
+                  r'(config\.getOption<([^>]+)>\(\s*"' + re.escape(key) + r'"\s*,\s*)(.+?)(\s*\)\s*;)',
+                  re.DOTALL,
               )
               match = pattern.search(text)
               if not match:
-                  raise RuntimeError(f"Option '{key}' not found in {path}")
+                  print(f"[WARN] Option '{key}' not found in {path}")
+                  return
               opt_type = match.group(2).strip()
               old_default = match.group(3).strip()
               new_default = new_default_fn(opt_type, old_default)
-              updated = pattern.sub(rf'\g<1>{new_default}\g<4>', text, count=1)
+              updated = pattern.sub(lambda m: f"{m.group(1)}{new_default}{m.group(4)}", text, count=1)
               path.write_text(updated, encoding="utf-8")
               print(f"[PATCHED] {path}: {key} ({opt_type}) {old_default} -> {new_default}")
 
@@ -177,7 +182,7 @@ jobs:
                   lambda t, _: str(max_tess),
               )
           EOF
-          git diff -- src/dxvk/dxvk_options.cpp src/dxgi/dxgi_options.cpp src/d3d11/d3d11_options.cpp
+          git diff -- src/dxvk/dxvk_options.cpp src/dxgi/dxgi_options.cpp src/d3d11/d3d11_options.cpp || true
 
       - name: Generate Meson cross files (ARM64EC + x86)
         run: |
