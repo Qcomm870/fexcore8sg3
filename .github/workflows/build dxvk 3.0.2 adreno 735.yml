@@ -1,213 +1,147 @@
-name: Build DXVK ARM64EC (Adreno 735 / Turnip-KGSL)
+name: Build DXVK ARM64EC (Adreno 735)
 
 on:
   workflow_dispatch:
     inputs:
       dxvk_ref:
-        description: "Upstream doitsujin/dxvk tag, branch, or commit"
+        description: 'Тег или ветка doitsujin/dxvk'
         required: true
-        default: "v3.0.2"
-      llvm_mingw_tag:
-        description: "mstorsjo/llvm-mingw release tag"
-        required: true
-        default: "20261202"
+        default: 'v3.0.2'
       enable_gplasync:
-        description: "Apply Ph42oN dxvk-gplasync patch (optional)"
+        description: 'Применить патч dxvk-gplasync'
         type: boolean
-        required: false
-        default: false
-      gplasync_patch_url:
-        description: "Custom URL to dxvk-gplasync patch (leave empty for auto-match by dxvk_ref)"
-        required: false
-        default: ""
+        required: true
+        default: true
 
-permissions:
-  contents: read
+env:
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
 
 jobs:
   build-arm64ec:
-    name: DXVK ${{ inputs.dxvk_ref }} (ARM64EC A735)
     runs-on: ubuntu-24.04
 
     steps:
-      - name: Checkout fork repository (patches & config)
+      - name: Checkout repository (patches)
         uses: actions/checkout@v4
 
-      - name: Install host build dependencies
+      - name: Checkout doitsujin/dxvk
+        uses: actions/checkout@v4
+        with:
+          repository: doitsujin/dxvk
+          ref: ${{ inputs.dxvk_ref || 'v3.0.2' }}
+          path: dxvk-src
+          submodules: recursive
+
+      - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            ca-certificates curl xz-utils git build-essential \
-            python3 pkg-config zstd meson ninja-build wget unzip ccache patch
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build glslang-tools ccache pkg-config \
+            curl jq xz-utils patch git
 
-      - name: Get week key for glslang cache
-        id: date
-        run: echo "week=$(date +%Y-%W)" >> "$GITHUB_OUTPUT"
+      - name: Install latest LLVM-MinGW
+        run: |
+          URL=$(curl -fsSL https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest \
+            | jq -r '.assets[].browser_download_url' \
+            | grep -E 'ucrt-ubuntu-.*-x86_64\.tar\.xz$' \
+            | head -n 1)
+          echo "Downloading $URL"
+          curl -fsSL "$URL" -o llvm-mingw.tar.xz
+          mkdir -p "$GITHUB_WORKSPACE/llvm-mingw"
+          tar -xf llvm-mingw.tar.xz -C "$GITHUB_WORKSPACE/llvm-mingw" --strip-components=1
+          rm -f llvm-mingw.tar.xz
+          echo "$GITHUB_WORKSPACE/llvm-mingw/bin" >> "$GITHUB_PATH"
 
       - name: Cache ccache
         uses: actions/cache@v4
         with:
-          path: ~/.cache/ccache
-          key: ccache-dxvk-a735-ec-${{ inputs.dxvk_ref }}-${{ inputs.llvm_mingw_tag }}-${{ inputs.enable_gplasync }}
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-arm64ec-${{ inputs.dxvk_ref }}-${{ github.sha }}
           restore-keys: |
-            ccache-dxvk-a735-ec-${{ inputs.dxvk_ref }}-
-            ccache-dxvk-a735-ec-
+            ccache-arm64ec-${{ inputs.dxvk_ref }}-
+            ccache-arm64ec-
 
-      - name: Cache glslang
-        id: cache-glslang
-        uses: actions/cache@v4
-        with:
-          path: glslang
-          key: glslang-master-tot-${{ runner.os }}-${{ steps.date.outputs.week }}
-          restore-keys: glslang-master-tot-${{ runner.os }}-
-
-      - name: Download glslang
-        if: steps.cache-glslang.outputs.cache-hit != 'true'
-        run: |
-          wget -q https://github.com/KhronosGroup/glslang/releases/download/master-tot/glslang-master-linux-Release.zip
-          unzip -qo glslang-master-linux-Release.zip -d glslang
-          rm -f glslang-master-linux-Release.zip
-
-      - name: Cache LLVM-MinGW (${{ inputs.llvm_mingw_tag }})
-        id: cache-llvm-mingw
-        uses: actions/cache@v4
-        with:
-          path: /opt/llvm-mingw
-          key: llvm-mingw-${{ inputs.llvm_mingw_tag }}-ucrt-ubuntu22-x86_64
-
-      - name: Install LLVM-MinGW
-        if: steps.cache-llvm-mingw.outputs.cache-hit != 'true'
-        run: |
-          TAG="${{ inputs.llvm_mingw_tag }}"
-          wget -q "https://github.com/mstorsjo/llvm-mingw/releases/download/${TAG}/llvm-mingw-${TAG}-ucrt-ubuntu-22.04-x86_64.tar.xz" -O llvm-mingw.tar.xz
-          sudo mkdir -p /opt/llvm-mingw
-          sudo tar -C /opt/llvm-mingw --strip-components=1 -xJf llvm-mingw.tar.xz
-          rm -f llvm-mingw.tar.xz
-
-      - name: Export toolchain PATH & configure ccache
-        run: |
-          echo "$PWD/glslang/bin" >> "$GITHUB_PATH"
-          echo "/opt/llvm-mingw/bin" >> "$GITHUB_PATH"
-          ccache --max-size=2G
-          ccache --zero-stats
-
-      - name: Clone DXVK (${{ inputs.dxvk_ref }})
-        run: |
-          git clone --branch "${{ inputs.dxvk_ref }}" --recurse-submodules \
-            https://github.com/doitsujin/dxvk.git dxvk-src
-          cd dxvk-src
-          echo "DXVK_COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
-
-      - name: Apply optional gplasync patch
-        if: inputs.enable_gplasync == true
+      - name: Apply dxvk-gplasync patch
+        if: ${{ inputs.enable_gplasync }}
+        working-directory: dxvk-src
         run: |
           REF="${{ inputs.dxvk_ref }}"
           VER="${REF#v}"
-          MAJOR_MINOR="$(echo "$VER" | awk -F. '{print $1"."$2}')"
-          CUSTOM_URL="${{ inputs.gplasync_patch_url }}"
-          BASE_RAW="https://gitlab.com/Ph42oN/dxvk-gplasync/-/raw/main/patches"
+          BASE_URL="https://gitlab.com/Ph42oN/dxvk-gplasync/-/raw/main/patches"
 
-          download_patch() {
-            curl -fsSL "$1" -o gplasync.patch
-          }
-
-          if [ -n "$CUSTOM_URL" ]; then
-            echo "Fetching custom gplasync patch: $CUSTOM_URL"
-            download_patch "$CUSTOM_URL"
-          elif [ "$REF" = "master" ]; then
-            echo "Fetching gplasync master patch"
-            download_patch "${BASE_RAW}/dxvk-gplasync-master.patch"
+          if [ "$REF" = "master" ] || [ "$REF" = "main" ]; then
+            curl -fsSL "$BASE_URL/dxvk-gplasync-master.patch" -o gplasync.patch
           else
-            if download_patch "${BASE_RAW}/dxvk-gplasync-${VER}-1.patch"; then
-              echo "Fetched dxvk-gplasync-${VER}-1.patch"
-            elif download_patch "${BASE_RAW}/dxvk-gplasync-${MAJOR_MINOR}-1.patch"; then
-              echo "Fetched fallback dxvk-gplasync-${MAJOR_MINOR}-1.patch"
-            else
-              echo "Error: no matching gplasync patch found for ${REF} (${VER} / ${MAJOR_MINOR})"
-              exit 1
+            MAJOR_MINOR="$(echo "$VER" | cut -d. -f1,2)"
+            if ! curl -fsSL "$BASE_URL/dxvk-gplasync-${VER}-1.patch" -o gplasync.patch; then
+              echo "Fallback to ${MAJOR_MINOR}-1.patch"
+              curl -fsSL "$BASE_URL/dxvk-gplasync-${MAJOR_MINOR}-1.patch" -o gplasync.patch
             fi
           fi
 
-          cd dxvk-src
-          patch -p1 --fuzz=3 < ../gplasync.patch
+          patch -p1 --fuzz=3 < gplasync.patch
+          rm -f gplasync.patch
 
-      - name: Apply local patches (patches/*.patch)
+      - name: Apply custom local patches
+        working-directory: dxvk-src
         run: |
-          if [ -d "patches" ] && compgen -G "patches/*.patch" > /dev/null; then
-            cd dxvk-src
-            for p in ../patches/*.patch; do
-              echo "Applying $p..."
-              git apply --check "$p"
-              git apply "$p"
-            done
-          else
-            echo "No local patches found in patches/, skipping."
-          fi
+          shopt -s nullglob
+          for p in ../patches/*.patch; do
+            echo "Applying $p"
+            patch -p1 --fuzz=3 < "$p"
+          done
 
-      - name: Generate Meson ARM64EC cross-file (Cortex-A720 + ThinLTO + safe LLD)
+      - name: Generate Meson ARM64EC cross-file
         run: |
-          cat <<'EOF' > build-arm64ec-a735.txt
+          cat << 'EOF' > build-arm64ec-a735.txt
           [binaries]
           c = ['ccache', 'arm64ec-w64-mingw32-clang']
           cpp = ['ccache', 'arm64ec-w64-mingw32-clang++']
-          ar = 'llvm-ar'
-          strip = 'llvm-strip'
+          ar = 'arm64ec-w64-mingw32-ar'
+          strip = 'arm64ec-w64-mingw32-strip'
           windres = 'arm64ec-w64-mingw32-windres'
-          widl = 'arm64ec-w64-mingw32-widl'
-          pkg-config = 'pkg-config'
+          dlltool = 'arm64ec-w64-mingw32-dlltool'
+          pkgconfig = 'pkg-config'
+
+          [properties]
+          needs_exe_wrapper = true
 
           [built-in options]
-          c_args = ['-O3', '-mcpu=cortex-a720', '-flto=thin', '-ffunction-sections', '-fdata-sections']
-          cpp_args = ['-O3', '-mcpu=cortex-a720', '-flto=thin', '-ffunction-sections', '-fdata-sections', '-include', 'new', '-include', 'algorithm']
-          c_link_args = ['-flto=thin', '-Wl,-mllvm,-mcpu=cortex-a720', '-Wl,--gc-sections', '-Wl,--icf=safe', '-static', '-static-libgcc']
-          cpp_link_args = ['-flto=thin', '-Wl,-mllvm,-mcpu=cortex-a720', '-Wl,--gc-sections', '-Wl,--icf=safe', '-static', '-static-libgcc', '-static-libstdc++']
+          c_args = ['-O3', '-mcpu=cortex-a720', '-ffunction-sections', '-fdata-sections']
+          cpp_args = ['-O3', '-mcpu=cortex-a720', '-ffunction-sections', '-fdata-sections', '-include', 'new', '-include', 'algorithm']
+          c_link_args = ['-Wl,--gc-sections', '-Wl,--icf=safe']
+          cpp_link_args = ['-Wl,--gc-sections', '-Wl,--icf=safe']
 
           [host_machine]
           system = 'windows'
           cpu_family = 'aarch64'
-          cpu = 'aarch64'
+          cpu = 'arm64ec'
           endian = 'little'
           EOF
 
-      - name: Configure & Build DXVK ARM64EC
+      - name: Configure and build DXVK
         run: |
           meson setup build-arm64ec dxvk-src \
             --cross-file build-arm64ec-a735.txt \
             --buildtype=release \
+            --prefix="$GITHUB_WORKSPACE/dxvk-out" \
             -Dstrip=true \
-            -Db_ndebug=if-release \
             -Denable_d3d8=true \
             -Denable_d3d9=true \
             -Denable_d3d10=true \
             -Denable_d3d11=true \
             -Denable_dxgi=true
-          ninja -C build-arm64ec -j"$(nproc)"
-          ccache --show-stats
+          ninja -C build-arm64ec
+          meson install -C build-arm64ec --no-rebuild
+          ccache -s
 
-      - name: Package ARM64EC DLLs & verify PE/COFF machine type
+      - name: Package DLLs
         run: |
-          mkdir -p out/system32
-          for dll in \
-            build-arm64ec/src/d3d8/d3d8.dll \
-            build-arm64ec/src/d3d9/d3d9.dll \
-            build-arm64ec/src/d3d10/d3d10core.dll \
-            build-arm64ec/src/d3d11/d3d11.dll \
-            build-arm64ec/src/dxgi/dxgi.dll; do
-            if [ -f "$dll" ]; then
-              cp "$dll" out/system32/
-            fi
-          done
+          mkdir -p release-dlls
+          find dxvk-out -type f -name '*.dll' -exec cp -v {} release-dlls/ \;
 
-          llvm-strip --strip-all out/system32/*.dll
-          llvm-readobj --file-headers out/system32/d3d11.dll | grep -E "Machine|Characteristics"
-          llvm-readobj --coff-exports out/system32/d3d11.dll | head -n 30
-
-          ARCHIVE_NAME="dxvk-a735-arm64ec-${{ inputs.dxvk_ref }}-${{ env.DXVK_COMMIT }}.tar.zst"
-          tar --zstd -cf "$ARCHIVE_NAME" -C out system32
-          echo "ARCHIVE_NAME=$ARCHIVE_NAME" >> "$GITHUB_ENV"
-
-      - name: Upload ARM64EC artifact
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dxvk-a735-arm64ec-${{ inputs.dxvk_ref }}
-          path: ${{ env.ARCHIVE_NAME }}
+          name: dxvk-arm64ec-a735-${{ inputs.dxvk_ref }}
+          path: release-dlls/*.dll
