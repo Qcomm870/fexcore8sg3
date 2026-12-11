@@ -12,6 +12,11 @@ on:
         type: boolean
         required: true
         default: true
+      enable_binsem:
+        description: 'Применить патч binsem (DXVK_DISABLE_TIMELINE_SEMAPHORES=1)'
+        type: boolean
+        required: true
+        default: true
 
 env:
   CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -83,6 +88,14 @@ jobs:
           patch -p1 --forward --fuzz=3 -i gplasync.patch
           rm -f gplasync.patch
 
+      - name: Apply binsem patch
+        if: ${{ inputs.enable_binsem }}
+        working-directory: dxvk-src
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/The412Banner/Nightlies/main/patches/dxvk-binary-semaphores.patch" -o binsem.patch
+          patch -p1 --forward --fuzz=3 -i binsem.patch
+          rm -f binsem.patch
+
       - name: Apply custom local patches
         working-directory: dxvk-src
         run: |
@@ -107,6 +120,10 @@ jobs:
           widl = 'arm64ec-w64-mingw32-widl'
           pkg-config = 'pkg-config'
 
+          [built-in options]
+          c_args = ['-march=armv8.2-a+dotprod+fp16']
+          cpp_args = ['-march=armv8.2-a+dotprod+fp16']
+
           [host_machine]
           system = 'windows'
           cpu_family = 'aarch64'
@@ -123,6 +140,10 @@ jobs:
           windres = 'i686-w64-mingw32-windres'
           widl = 'i686-w64-mingw32-widl'
           pkg-config = 'pkg-config'
+
+          [built-in options]
+          c_args = ['-msse2']
+          cpp_args = ['-msse2']
 
           [host_machine]
           system = 'windows'
@@ -165,11 +186,14 @@ jobs:
         run: |
           REF="${{ inputs.dxvk_ref }}"
           VER="${REF#v}"
-          if [ "${{ inputs.enable_gplasync }}" = "true" ]; then
-            SUFFIX="gplasync-arm64ec-a735"
-          else
-            SUFFIX="arm64ec-a735"
+          SUFFIX=""
+          if [ "${{ inputs.enable_binsem }}" = "true" ]; then
+            SUFFIX="binsem-"
           fi
+          if [ "${{ inputs.enable_gplasync }}" = "true" ]; then
+            SUFFIX="${SUFFIX}gplasync-"
+          fi
+          SUFFIX="${SUFFIX}arm64ec-a735"
           VERSION_NAME="${VER}-${SUFFIX}"
           WCP_NAME="dxvk-${VERSION_NAME}.wcp"
 
