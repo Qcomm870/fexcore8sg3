@@ -69,18 +69,14 @@ jobs:
           (
             cd wn-drivers/mesa_ref
 
-            # Safe Turnip/IR3 optimization subset (no WFI relax, no cached-coherent staging,
-            # no aggressive LRZ bypasses, and no old IR3 preamble/legalize revert patches).
+            # Balanced, safe Turnip/IR3 subset (no WFI relax, no draw/VB state skipping,
+            # no barrier skipping, no mutable-format overrides, no aggressive LRZ bypasses).
             for script in \
-              30-tu-z-mutable.py \
               31-tu-z-lrz-rescue.py \
-              60-tu-sysmem-wfi-relax.py \
               61-tu-lrz-fs-sideeffects-no-invalidate.py \
               63-ir3-sched-prefer-lower-live.py \
               65-tu-z-shader-cache.py \
-              70-tu-skip-rast-order-barriers.py \
               71-tu-lrz-no-sticky-stencil-disable.py \
-              73-tu-vb-dedup.py \
               75-tu-sample-shading-gate.py
             do
               if [ -n "${VMAP[$script]:-}" ]; then
