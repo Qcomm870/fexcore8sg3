@@ -45,10 +45,11 @@ jobs:
         env:
           FS_FAST_MATH: ${{ github.event.inputs.fs_fast_math }}
           ENABLE_PERFETTO: ${{ github.event.inputs.enable_perfetto }}
+          MESA_REF: ${{ github.event.inputs.mesa_ref }}
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
-          git clone --depth 1 --branch "${{ github.event.inputs.mesa_ref }}" \
+          git clone --depth 1 --branch "$MESA_REF" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
 
           # 1. Extract patches from ALL Vauzi-17/710 branches
