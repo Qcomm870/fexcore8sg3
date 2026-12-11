@@ -15,6 +15,7 @@ on:
 
 env:
   CCACHE_DIR: ${{ github.workspace }}/.ccache
+  LLVM_MINGW_TAG: '20251104'
 
 jobs:
   build-arm64ec:
@@ -36,27 +37,33 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
-          sudo apt-get install -y meson ninja-build glslang-tools ccache zstd tar curl xz-utils patch
+          sudo apt-get install -y meson ninja-build glslang-tools ccache zstd tar curl xz-utils patch pkg-config
 
-      - name: Install latest LLVM-MinGW
+      - name: Cache LLVM-MinGW
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: /opt/llvm-mingw
+          key: llvm-mingw-${{ env.LLVM_MINGW_TAG }}-ubuntu22
+
+      - name: Install LLVM-MinGW
         run: |
-          LLVM_URL=$(curl -s https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest \
-            | grep -oE 'https://[^"]+ucrt-ubuntu-22\.04-x86_64\.tar\.xz' | head -n 1)
-          echo "Downloading: $LLVM_URL"
-          curl -L "$LLVM_URL" -o llvm-mingw.tar.xz
-          mkdir -p "$HOME/llvm-mingw"
-          tar -xf llvm-mingw.tar.xz -C "$HOME/llvm-mingw" --strip-components=1
-          rm -f llvm-mingw.tar.xz
-          echo "$HOME/llvm-mingw/bin" >> "$GITHUB_PATH"
+          if [ ! -d "/opt/llvm-mingw/bin" ]; then
+            curl -L "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/llvm-mingw-${LLVM_MINGW_TAG}-ucrt-ubuntu-22.04-x86_64.tar.xz" -o llvm-mingw.tar.xz
+            sudo mkdir -p /opt/llvm-mingw
+            sudo tar -xf llvm-mingw.tar.xz -C /opt/llvm-mingw --strip-components=1
+            rm -f llvm-mingw.tar.xz
+          fi
+          echo "/opt/llvm-mingw/bin" >> "$GITHUB_PATH"
 
       - name: Cache ccache
         uses: actions/cache@v4
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-arm64ec-x86-${{ inputs.dxvk_ref }}-${{ github.sha }}
+          key: ccache-ec-x86-${{ env.LLVM_MINGW_TAG }}-${{ inputs.dxvk_ref }}-${{ github.sha }}
           restore-keys: |
-            ccache-arm64ec-x86-${{ inputs.dxvk_ref }}-
-            ccache-arm64ec-x86-
+            ccache-ec-x86-${{ env.LLVM_MINGW_TAG }}-${{ inputs.dxvk_ref }}-
+            ccache-ec-x86-${{ env.LLVM_MINGW_TAG }}-
 
       - name: Apply dxvk-gplasync patch
         if: ${{ inputs.enable_gplasync }}
@@ -94,15 +101,11 @@ jobs:
           [binaries]
           c = ['ccache', 'arm64ec-w64-mingw32-clang']
           cpp = ['ccache', 'arm64ec-w64-mingw32-clang++']
-          ar = 'arm64ec-w64-mingw32-ar'
-          strip = 'arm64ec-w64-mingw32-strip'
+          ar = 'llvm-ar'
+          strip = 'llvm-strip'
           windres = 'arm64ec-w64-mingw32-windres'
-
-          [built-in options]
-          c_args = ['-O3', '-mcpu=cortex-a720']
-          cpp_args = ['-O3', '-mcpu=cortex-a720', '-include', 'new', '-include', 'algorithm']
-          c_link_args = []
-          cpp_link_args = []
+          widl = 'arm64ec-w64-mingw32-widl'
+          pkg-config = 'pkg-config'
 
           [host_machine]
           system = 'windows'
@@ -115,15 +118,11 @@ jobs:
           [binaries]
           c = ['ccache', 'i686-w64-mingw32-clang']
           cpp = ['ccache', 'i686-w64-mingw32-clang++']
-          ar = 'i686-w64-mingw32-ar'
-          strip = 'i686-w64-mingw32-strip'
+          ar = 'llvm-ar'
+          strip = 'llvm-strip'
           windres = 'i686-w64-mingw32-windres'
-
-          [built-in options]
-          c_args = ['-O3', '-msse2']
-          cpp_args = ['-O3', '-msse2', '-include', 'new', '-include', 'algorithm']
-          c_link_args = []
-          cpp_link_args = []
+          widl = 'i686-w64-mingw32-widl'
+          pkg-config = 'pkg-config'
 
           [host_machine]
           system = 'windows'
@@ -178,6 +177,9 @@ jobs:
           mkdir -p wcp-pkg/system32 wcp-pkg/syswow64
           find dxvk-out-arm64ec -type f -name '*.dll' -exec cp -v {} wcp-pkg/system32/ \;
           find dxvk-out-x86 -type f -name '*.dll' -exec cp -v {} wcp-pkg/syswow64/ \;
+
+          llvm-strip --strip-all wcp-pkg/system32/*.dll
+          llvm-strip --strip-all wcp-pkg/syswow64/*.dll
 
           cat << EOF > wcp-pkg/profile.json
           {
