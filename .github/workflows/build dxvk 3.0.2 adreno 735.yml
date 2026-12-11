@@ -17,9 +17,9 @@ on:
         required: false
         default: false
       gplasync_patch_url:
-        description: "URL to dxvk-gplasync patch (if enable_gplasync=true)"
+        description: "Custom URL to dxvk-gplasync patch (leave empty for auto-match by dxvk_ref)"
         required: false
-        default: "https://gitlab.com/Ph42oN/dxvk-gplasync/-/raw/main/patches/dxvk-gplasync-master.patch"
+        default: ""
 
 permissions:
   contents: read
@@ -101,10 +101,22 @@ jobs:
       - name: Apply optional gplasync patch
         if: inputs.enable_gplasync == true
         run: |
-          wget -q "${{ inputs.gplasync_patch_url }}" -O gplasync.patch
+          REF="${{ inputs.dxvk_ref }}"
+          CUSTOM_URL="${{ inputs.gplasync_patch_url }}"
+          BASE_RAW="https://gitlab.com/Ph42oN/dxvk-gplasync/-/raw/main/patches"
+
+          if [ -n "$CUSTOM_URL" ]; then
+            PATCH_URL="$CUSTOM_URL"
+          elif [ "$REF" = "master" ]; then
+            PATCH_URL="${BASE_RAW}/dxvk-gplasync-master.patch"
+          else
+            PATCH_URL="${BASE_RAW}/dxvk-gplasync-${REF}-1.patch"
+          fi
+
+          echo "Fetching gplasync patch: $PATCH_URL"
+          curl -fsSL "$PATCH_URL" -o gplasync.patch
           cd dxvk-src
-          git apply --check ../gplasync.patch
-          git apply ../gplasync.patch
+          git apply --3way ../gplasync.patch
 
       - name: Apply local patches (patches/*.patch)
         run: |
@@ -133,7 +145,7 @@ jobs:
 
           [built-in options]
           c_args = ['-O3', '-mcpu=cortex-a720', '-flto=thin', '-ffunction-sections', '-fdata-sections']
-          cpp_args = ['-O3', '-mcpu=cortex-a720', '-flto=thin', '-ffunction-sections', '-fdata-sections']
+          cpp_args = ['-O3', '-mcpu=cortex-a720', '-flto=thin', '-ffunction-sections', '-fdata-sections', '-include', 'new']
           c_link_args = ['-flto=thin', '-Wl,-mllvm,-mcpu=cortex-a720', '-Wl,--gc-sections', '-Wl,--icf=safe', '-static', '-static-libgcc']
           cpp_link_args = ['-flto=thin', '-Wl,-mllvm,-mcpu=cortex-a720', '-Wl,--gc-sections', '-Wl,--icf=safe', '-static', '-static-libgcc', '-static-libstdc++']
 
@@ -186,4 +198,3 @@ jobs:
         with:
           name: dxvk-a735-arm64ec-${{ inputs.dxvk_ref }}
           path: ${{ env.ARCHIVE_NAME }}
-          
