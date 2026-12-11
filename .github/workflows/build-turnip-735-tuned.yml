@@ -11,6 +11,10 @@ on:
         description: 'Relax FS FP32 math in ir3_optimize_loop (1 = enabled, 0 = strict IEEE)'
         required: true
         default: '0'
+      enable_perfetto:
+        description: 'Enable Perfetto GPU tracing in Turnip (1 = enabled, 0 = disabled)'
+        required: true
+        default: '0'
 
 jobs:
   build:
@@ -40,6 +44,7 @@ jobs:
       - name: Clone repos & apply stable Turnip/IR3 A735 optimizations
         env:
           FS_FAST_MATH: ${{ github.event.inputs.fs_fast_math }}
+          ENABLE_PERFETTO: ${{ github.event.inputs.enable_perfetto }}
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
           git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
@@ -107,6 +112,7 @@ jobs:
           import subprocess
 
           fs_fast_math = os.environ.get("FS_FAST_MATH", "0") == "1"
+          enable_perfetto = os.environ.get("ENABLE_PERFETTO", "0") == "1"
 
           # --- A. Skip RB_CCU_CNTL (0x8e07) in tu6_init_static_regs on A7XX (KGSL cp_protect rejects 0x8e07 even on PIPE_BR) ---
           cmd_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cmd_buffer.cc"
@@ -375,7 +381,7 @@ jobs:
               "-Dgbm=disabled",
               "-Degl=disabled",
               "-Dglx=disabled",
-              "-Dperfetto=false",
+              "-Dperfetto=true" if enable_perfetto else "-Dperfetto=false",
               "-Dvalgrind=disabled",
               "-Dandroid-libbacktrace=disabled",
               "-Dbuild-tests=false",
@@ -407,13 +413,103 @@ jobs:
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
           print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true.")
 
-          # --- I. Diagnostics: git diff --stat & RB_CCU_CNTL diff ---
+          # --- G2. Zero-overhead TU_A735_TRACE=1 runtime tracer (logs to logcat only when TU_A735_TRACE=1) ---
+          q_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_queue.cc"
+          if os.path.isfile(q_cc):
+              with open(q_cc, "r", encoding="utf-8") as f:
+                  qtxt = f.read()
+              if "tu_a735_gmem_cnt" not in qtxt:
+                  hdr_inc = '#include <inttypes.h>\n#include <stdlib.h>\n#include "util/log.h"\n#include "util/os_time.h"\n'
+                  cnt_def = 'extern "C" { uint64_t tu_a735_gmem_cnt = 0; uint64_t tu_a735_sysmem_cnt = 0; uint64_t tu_a735_cs_grow_cnt = 0; }\n'
+                  qtxt = hdr_inc + cnt_def + qtxt
+                  m_qs = re.search(r'(tu_queue_submit\s*\([^)]*\)\s*\{)', qtxt, re.DOTALL)
+                  if m_qs:
+                      qs_hook = '''
+             static int a735_tr = -1;
+             if (__builtin_expect(a735_tr < 0, 0)) {
+                const char *e = getenv("TU_A735_TRACE");
+                a735_tr = (e && e[0] == '1') ? 1 : 0;
+             }
+             if (__builtin_expect(a735_tr == 1, 0)) {
+                static uint64_t subs = 0, last_ns = 0;
+                uint64_t s = __atomic_add_fetch(&subs, 1, __ATOMIC_RELAXED);
+                int64_t now = os_time_get_nano();
+                uint64_t prev = __atomic_load_n(&last_ns, __ATOMIC_RELAXED);
+                if (now > 0 && (uint64_t)now - prev >= 5000000000ULL &&
+                    __atomic_compare_exchange_n(&last_ns, &prev, (uint64_t)now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                   mesa_logi("[A735_TRACE] stat submits=%" PRIu64 " gmem=%" PRIu64 " sysmem=%" PRIu64 " cs_grow=%" PRIu64,
+                             s,
+                             __atomic_load_n(&tu_a735_gmem_cnt, __ATOMIC_RELAXED),
+                             __atomic_load_n(&tu_a735_sysmem_cnt, __ATOMIC_RELAXED),
+                             __atomic_load_n(&tu_a735_cs_grow_cnt, __ATOMIC_RELAXED));
+                }
+             }'''
+                      qtxt = qtxt[:m_qs.end()] + qs_hook + qtxt[m_qs.end():]
+                      print("[APPLIED] TU_A735_TRACE submit counter in tu_queue.cc.")
+                  else:
+                      print("[WARN] tu_queue_submit anchor not found; counters defined only.")
+                  with open(q_cc, "w", encoding="utf-8") as f:
+                      f.write(qtxt)
+
+          dev_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_device.cc"
+          if os.path.isfile(dev_cc):
+              with open(dev_cc, "r", encoding="utf-8") as f:
+                  dvtxt = f.read()
+              if "a735_dev_trace" not in dvtxt:
+                  m_cd = re.search(r'(\*pDevice\s*=\s*tu_device_to_handle\(device\);)', dvtxt)
+                  if m_cd:
+                      dv_hook = '''/* a735_dev_trace */
+             if (getenv("TU_A735_TRACE") && getenv("TU_A735_TRACE")[0] == '1') {
+                const char *td = getenv("TU_DEBUG");
+                const char *fd = getenv("FD_MESA_DEBUG");
+                const char *sc = getenv("MESA_SHADER_CACHE_MAX_SIZE");
+                const char *pm = getenv("MESA_VK_WSI_PRESENT_MODE");
+                mesa_logi("[A735_TRACE] dev=%s TU_DEBUG=%s FD_DEBUG=%s cache=%s present=%s",
+                          physical_device->name ? physical_device->name : "?",
+                          td ? td : "-", fd ? fd : "-", sc ? sc : "-", pm ? pm : "-");
+             }
+             '''
+                      dvtxt = '#include <stdlib.h>\n#include "util/log.h"\n' + dvtxt[:m_cd.start()] + dv_hook + dvtxt[m_cd.start():]
+                      with open(dev_cc, "w", encoding="utf-8") as f:
+                          f.write(dvtxt)
+                      print("[APPLIED] TU_A735_TRACE device init log in tu_device.cc.")
+
+          with open(cmd_cc, "r", encoding="utf-8") as f:
+              cmd_txt = f.read()
+          if "tu_a735_gmem_cnt" not in cmd_txt:
+              cmd_changed = False
+              for fn_name, var_name in (("tu6_tile_render_begin", "tu_a735_gmem_cnt"), ("tu6_sysmem_render_begin", "tu_a735_sysmem_cnt")):
+                  m_rb = re.search(rf'({fn_name}\s*\([^)]*\)\s*\{{)', cmd_txt, re.DOTALL)
+                  if m_rb:
+                      cmd_txt = cmd_txt[:m_rb.end()] + f'\n   __atomic_fetch_add(&{var_name}, 1, __ATOMIC_RELAXED);' + cmd_txt[m_rb.end():]
+                      cmd_changed = True
+              if cmd_changed:
+                  cmd_txt = 'extern "C" { extern uint64_t tu_a735_gmem_cnt; extern uint64_t tu_a735_sysmem_cnt; }\n' + cmd_txt
+                  with open(cmd_cc, "w", encoding="utf-8") as f:
+                      f.write(cmd_txt)
+                  print("[APPLIED] TU_A735_TRACE GMEM/Sysmem pass counters in tu_cmd_buffer.cc.")
+
+          with open(cs_cc, "r", encoding="utf-8") as f:
+              ctxt = f.read()
+          if "tu_a735_cs_grow_cnt" not in ctxt:
+              m_cg = re.search(r'(tu_cs_add_bo\s*\([^)]*\)\s*\{)', ctxt, re.DOTALL)
+              if m_cg:
+                  ctxt = 'extern "C" { extern uint64_t tu_a735_cs_grow_cnt; }\n' + ctxt[:m_cg.end()] + '\n   __atomic_fetch_add(&tu_a735_cs_grow_cnt, 1, __ATOMIC_RELAXED);' + ctxt[m_cg.end():]
+                  with open(cs_cc, "w", encoding="utf-8") as f:
+                      f.write(ctxt)
+                  print("[APPLIED] TU_A735_TRACE CS grow counter in tu_cs.cc.")
+
+          # --- I. Diagnostics: git diff --stat, 0x8e07/RB_CCU_CACHE_CNTL, FD735 props ---
           print("=== git diff --stat (active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
           print("=== All RB_CCU_CNTL sites in src/freedreno/vulkan ===")
           print(subprocess.run(["grep", "-rn", "-C", "2", "RB_CCU_CNTL", "wn-drivers/mesa_ref/src/freedreno/vulkan/"], capture_output=True, text=True).stdout[:3000])
           print("=== tu6_init_static_regs RB_CCU_CNTL diff ===")
           print(subprocess.run(["git", "-C", "wn-drivers/mesa_ref", "diff", "-U4", "--", "src/freedreno/vulkan/tu_cmd_buffer.cc"], capture_output=True, text=True).stdout[:2500])
+          print("=== 0x8e07 & RB_CCU_CACHE_CNTL in src/freedreno ===")
+          print(subprocess.run(["grep", "-rn", "-E", "0x8e07|RB_CCU_CACHE_CNTL", "wn-drivers/mesa_ref/src/freedreno/registers/", "wn-drivers/mesa_ref/src/freedreno/vulkan/"], capture_output=True, text=True).stdout[:3000])
+          print("=== FD735 entry in freedreno_devices.py ===")
+          print(subprocess.run(["grep", "-n", "-C", "8", "FD735", "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"], capture_output=True, text=True).stdout[:2000])
           EOF
 
       - name: Build & Collect Optimized A735 ZIP (Stock Devfreq, Pure Turnip)
