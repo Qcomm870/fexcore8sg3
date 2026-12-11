@@ -501,7 +501,7 @@ jobs:
                       cmd_txt = cmd_txt[:m_rb.end()] + f'\n   __atomic_fetch_add(&{var_name}, 1, __ATOMIC_RELAXED);' + extra_call + cmd_txt[m_rb.end():]
                       cmd_changed = True
               if cmd_changed:
-                  cmd_txt = 'extern "C" { extern uint64_t tu_a735_gmem_cnt; extern uint64_t tu_a735_sysmem_cnt; void tu_a735_maybe_log(void); }\n' + cmd_txt
+                  cmd_txt = '#include <stdint.h>\nextern "C" { extern uint64_t tu_a735_gmem_cnt; extern uint64_t tu_a735_sysmem_cnt; void tu_a735_maybe_log(void); }\n' + cmd_txt
                   with open(cmd_cc, "w", encoding="utf-8") as f:
                       f.write(cmd_txt)
                   print(f"[APPLIED] TU_A735_TRACE GMEM/Sysmem pass counters in tu_cmd_buffer.cc (periodic_hook={not submit_hooked}).")
@@ -511,7 +511,7 @@ jobs:
           if "tu_a735_cs_grow_cnt" not in ctxt:
               m_cg = re.search(r'(tu_cs_add_bo\s*\([^)]*\)\s*\{)', ctxt, re.DOTALL)
               if m_cg:
-                  ctxt = 'extern "C" { extern uint64_t tu_a735_cs_grow_cnt; }\n' + ctxt[:m_cg.end()] + '\n   __atomic_fetch_add(&tu_a735_cs_grow_cnt, 1, __ATOMIC_RELAXED);' + ctxt[m_cg.end():]
+                  ctxt = '#include <stdint.h>\nextern "C" { extern uint64_t tu_a735_cs_grow_cnt; }\n' + ctxt[:m_cg.end()] + '\n   __atomic_fetch_add(&tu_a735_cs_grow_cnt, 1, __ATOMIC_RELAXED);' + ctxt[m_cg.end():]
                   with open(cs_cc, "w", encoding="utf-8") as f:
                       f.write(ctxt)
                   print("[APPLIED] TU_A735_TRACE CS grow counter in tu_cs.cc.")
