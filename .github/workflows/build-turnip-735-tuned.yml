@@ -533,29 +533,41 @@ jobs:
           with open(cmd_cc, "r", encoding="utf-8") as f:
               c_lines = f.readlines()
           for idx, line in enumerate(c_lines):
-              if "use_sysmem_rendering(" in line:
-                  print("".join(c_lines[idx:idx+110]))
+              if re.match(r'^use_sysmem_rendering\s*\(', line):
+                  print("".join(c_lines[max(0, idx-2):idx+110]))
                   break
 
           at_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_autotune.cc"
           if os.path.isfile(at_cc):
-              print("=== tu_autotune_use_bypass (tu_autotune.cc) ===")
+              print("=== tu_autotune.cc (key functions) ===")
               with open(at_cc, "r", encoding="utf-8") as f:
                   a_lines = f.readlines()
               for idx, line in enumerate(a_lines):
-                  if "tu_autotune_use_bypass(" in line:
-                      print("".join(a_lines[max(0, idx-35):idx+110]))
-                      break
+                  if re.search(r'(use_bypass|use_sysmem|drawcall|gmem_bandwidth)', line):
+                      print(f"L{idx+1}: {line.rstrip()}")
+              print("--- tu_autotune.cc tail (last 180 lines) ---")
+              print("".join(a_lines[-180:]))
 
-          print("=== WinNative balance/perf patches & MAINTENANCE ===")
-          for pf in ["wn-drivers/patches/apply_balance_variant.py", "wn-drivers/patches/apply_perf_variant.py", "wn-drivers/MAINTENANCE.md"]:
-              if os.path.isfile(pf):
-                  print(f"--- {pf} ---")
-                  with open(pf, "r", encoding="utf-8") as f:
-                      print(f.read()[:3500])
-
-          print("=== All Vauzi patches list ===")
-          print(subprocess.run(["find", "vauzi-patches", "vauzi-710", "-maxdepth", "3", "-type", "f"], capture_output=True, text=True).stdout[:3000])
+          print("=== Vauzi candidate patches ===")
+          v_cands = [
+              "09-tu-ir3-subgroup-half-warp.patch",
+              "72-tu-rast-order-prim-mode.py",
+              "71-tu-lrz-no-sticky-stencil-disable.py",
+              "70-tu-skip-rast-order-barriers.py",
+              "61-tu-lrz-fs-sideeffects-no-invalidate.py",
+              "60-tu-sysmem-wfi-relax.py",
+              "31-tu-z-lrz-rescue.py",
+              "32-tu-z-texfast.py",
+          ]
+          for vp in v_cands:
+              matches = []
+              for root, _, files in os.walk("vauzi-patches"):
+                  if vp in files:
+                      matches.append(os.path.join(root, vp))
+              if matches:
+                  print(f"--- {vp} ---")
+                  with open(matches[0], "r", encoding="utf-8", errors="replace") as f:
+                      print(f.read()[:2000])
           EOF
 
       - name: Build & Collect Optimized A735 ZIP (Stock Devfreq, Pure Turnip)
