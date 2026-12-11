@@ -427,7 +427,8 @@ jobs:
                   cnt_def = (
                       'extern "C" { uint64_t tu_a735_gmem_cnt = 0; uint64_t tu_a735_sysmem_cnt = 0; '
                       'uint64_t tu_a735_cs_grow_cnt = 0; uint64_t tu_a735_sub_cnt = 0; }\n'
-                      'extern "C" void tu_a735_maybe_log(void) {\n'
+                      'extern "C" void tu_a735_maybe_log(void);\n'
+            'extern "C" void tu_a735_maybe_log(void) {\n'
                       '   static int a735_tr = -1;\n'
                       '   if (__builtin_expect(a735_tr < 0, 0)) {\n'
                       '      const char *e = getenv("TU_A735_TRACE");\n'
