@@ -422,7 +422,7 @@ jobs:
                   hdr_inc = '#include <inttypes.h>\n#include <stdlib.h>\n#include "util/log.h"\n#include "util/os_time.h"\n'
                   cnt_def = 'extern "C" { uint64_t tu_a735_gmem_cnt = 0; uint64_t tu_a735_sysmem_cnt = 0; uint64_t tu_a735_cs_grow_cnt = 0; }\n'
                   qtxt = hdr_inc + cnt_def + qtxt
-                  m_qs = re.search(r'(tu_queue_submit\s*\([^)]*\)\s*\{)', qtxt, re.DOTALL)
+                  m_qs = re.search(r'(\b(?:tu_queue_submit(?:_locked)?|tu_QueueSubmit2?)\s*\([^;{}]*?\)\s*\{)', qtxt, re.DOTALL)
                   if m_qs:
                       qs_hook = '''
              static int a735_tr = -1;
@@ -447,7 +447,7 @@ jobs:
                       qtxt = qtxt[:m_qs.end()] + qs_hook + qtxt[m_qs.end():]
                       print("[APPLIED] TU_A735_TRACE submit counter in tu_queue.cc.")
                   else:
-                      print("[WARN] tu_queue_submit anchor not found; counters defined only.")
+                      print("[WARN] tu_queue_submit anchor not found; submit lines:\n" + "\n".join(l for l in qtxt.splitlines() if "submit" in l.lower() and "(" in l)[:15])
                   with open(q_cc, "w", encoding="utf-8") as f:
                       f.write(qtxt)
 
