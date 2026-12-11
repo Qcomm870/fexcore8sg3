@@ -48,63 +48,8 @@ jobs:
           MESA_REF: ${{ github.event.inputs.mesa_ref }}
         run: |
           git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
-          git clone --depth 1 --no-single-branch https://github.com/Vauzi-17/710.git vauzi-710
           git clone --depth 1 --branch "$MESA_REF" \
             https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
-
-          # 1. Extract patches from ALL Vauzi-17/710 branches
-          mkdir -p "$PWD/vauzi-patches"
-          (
-            cd "$PWD/vauzi-710"
-            for br in $(git for-each-ref --format='%(refname:short)' refs/remotes/origin/ | grep -v 'HEAD$'); do
-              git archive "$br" -- patches 2>/dev/null | tar -x -C "$OLDPWD/vauzi-patches" --strip-components=1 || true
-            done
-          )
-
-          declare -A VMAP
-          while IFS= read -r fpath; do
-            VMAP["$(basename "$fpath")"]="$fpath"
-          done < <(find "$PWD/vauzi-patches" "$PWD/vauzi-710" -type f \( -name "*.py" -o -name "*.patch" \))
-
-          (
-            cd wn-drivers/mesa_ref
-
-            # Balanced, safe Turnip/IR3 subset (no WFI relax, no draw/VB state skipping,
-            # no barrier skipping, no mutable-format overrides, no aggressive LRZ bypasses).
-            for script in \
-              31-tu-z-lrz-rescue.py \
-              61-tu-lrz-fs-sideeffects-no-invalidate.py \
-              63-ir3-sched-prefer-lower-live.py \
-              65-tu-z-shader-cache.py \
-              71-tu-lrz-no-sticky-stencil-disable.py \
-              75-tu-sample-shading-gate.py
-            do
-              if [ -n "${VMAP[$script]:-}" ]; then
-                if python3 "${VMAP[$script]}"; then
-                  echo "[APPLIED] $script"
-                else
-                  echo "[SKIPPED] $script (context changed or already upstream)"
-                fi
-              else
-                echo "[NOT FOUND] $script"
-              fi
-            done
-
-            for patch_name in \
-              01-u_gralloc-always-use-ubwc-detection.patch
-            do
-              if [ -n "${VMAP[$patch_name]:-}" ]; then
-                if git apply --check "${VMAP[$patch_name]}" 2>/dev/null; then
-                  git apply "${VMAP[$patch_name]}"
-                  echo "[APPLIED] $patch_name"
-                else
-                  echo "[SKIPPED] $patch_name (context changed or already upstream)"
-                fi
-              else
-                echo "[NOT FOUND] $patch_name"
-              fi
-            done
-          )
 
           # 2. Pure Mesa/Freedreno/IR3 A735 optimizations (NO forced GPU clocks / NO PWR_MAX)
           python3 - << 'EOF'
