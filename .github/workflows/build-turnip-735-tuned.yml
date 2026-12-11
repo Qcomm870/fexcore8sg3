@@ -415,41 +415,56 @@ jobs:
 
           # --- G2. Zero-overhead TU_A735_TRACE=1 runtime tracer (logs to logcat only when TU_A735_TRACE=1) ---
           q_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_queue.cc"
+          kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
+          vk_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
+          # Ensure counters are defined in tu_queue.cc (always compiled)
           if os.path.isfile(q_cc):
               with open(q_cc, "r", encoding="utf-8") as f:
                   qtxt = f.read()
               if "tu_a735_gmem_cnt" not in qtxt:
                   hdr_inc = '#include <inttypes.h>\n#include <stdlib.h>\n#include "util/log.h"\n#include "util/os_time.h"\n'
-                  cnt_def = 'extern "C" { uint64_t tu_a735_gmem_cnt = 0; uint64_t tu_a735_sysmem_cnt = 0; uint64_t tu_a735_cs_grow_cnt = 0; }\n'
+                  cnt_def = (
+                      'extern "C" { uint64_t tu_a735_gmem_cnt = 0; uint64_t tu_a735_sysmem_cnt = 0; '
+                      'uint64_t tu_a735_cs_grow_cnt = 0; uint64_t tu_a735_sub_cnt = 0; }\n'
+                      'extern "C" void tu_a735_maybe_log(void) {\n'
+                      '   static int a735_tr = -1;\n'
+                      '   if (__builtin_expect(a735_tr < 0, 0)) {\n'
+                      '      const char *e = getenv("TU_A735_TRACE");\n'
+                      '      a735_tr = (e && e[0] == \'1\') ? 1 : 0;\n'
+                      '   }\n'
+                      '   if (__builtin_expect(a735_tr == 1, 0)) {\n'
+                      '      static uint64_t last_ns = 0;\n'
+                      '      uint64_t s = __atomic_add_fetch(&tu_a735_sub_cnt, 1, __ATOMIC_RELAXED);\n'
+                      '      int64_t now = os_time_get_nano();\n'
+                      '      uint64_t prev = __atomic_load_n(&last_ns, __ATOMIC_RELAXED);\n'
+                      '      if (now > 0 && (uint64_t)now - prev >= 5000000000ULL &&\n'
+                      '          __atomic_compare_exchange_n(&last_ns, &prev, (uint64_t)now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {\n'
+                      '         mesa_logi("[A735_TRACE] stat ticks=%" PRIu64 " gmem=%" PRIu64 " sysmem=%" PRIu64 " cs_grow=%" PRIu64,\n'
+                      '                   s,\n'
+                      '                   __atomic_load_n(&tu_a735_gmem_cnt, __ATOMIC_RELAXED),\n'
+                      '                   __atomic_load_n(&tu_a735_sysmem_cnt, __ATOMIC_RELAXED),\n'
+                      '                   __atomic_load_n(&tu_a735_cs_grow_cnt, __ATOMIC_RELAXED));\n'
+                      '      }\n'
+                      '   }\n'
+                      '}\n'
+                  )
                   qtxt = hdr_inc + cnt_def + qtxt
-                  m_qs = re.search(r'(\b(?:tu_queue_submit(?:_locked)?|tu_QueueSubmit2?)\s*\([^;{}]*?\)\s*\{)', qtxt, re.DOTALL)
-                  if m_qs:
-                      qs_hook = '''
-             static int a735_tr = -1;
-             if (__builtin_expect(a735_tr < 0, 0)) {
-                const char *e = getenv("TU_A735_TRACE");
-                a735_tr = (e && e[0] == '1') ? 1 : 0;
-             }
-             if (__builtin_expect(a735_tr == 1, 0)) {
-                static uint64_t subs = 0, last_ns = 0;
-                uint64_t s = __atomic_add_fetch(&subs, 1, __ATOMIC_RELAXED);
-                int64_t now = os_time_get_nano();
-                uint64_t prev = __atomic_load_n(&last_ns, __ATOMIC_RELAXED);
-                if (now > 0 && (uint64_t)now - prev >= 5000000000ULL &&
-                    __atomic_compare_exchange_n(&last_ns, &prev, (uint64_t)now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-                   mesa_logi("[A735_TRACE] stat submits=%" PRIu64 " gmem=%" PRIu64 " sysmem=%" PRIu64 " cs_grow=%" PRIu64,
-                             s,
-                             __atomic_load_n(&tu_a735_gmem_cnt, __ATOMIC_RELAXED),
-                             __atomic_load_n(&tu_a735_sysmem_cnt, __ATOMIC_RELAXED),
-                             __atomic_load_n(&tu_a735_cs_grow_cnt, __ATOMIC_RELAXED));
-                }
-             }'''
-                      qtxt = qtxt[:m_qs.end()] + qs_hook + qtxt[m_qs.end():]
-                      print("[APPLIED] TU_A735_TRACE submit counter in tu_queue.cc.")
-                  else:
-                      print("[WARN] tu_queue_submit anchor not found; submit lines:\n" + "\n".join(l for l in qtxt.splitlines() if "submit" in l.lower() and "(" in l)[:15])
                   with open(q_cc, "w", encoding="utf-8") as f:
                       f.write(qtxt)
+                  print("[APPLIED] Defined tu_a735_maybe_log in tu_queue.cc.")
+
+          # Hook tu_a735_maybe_log() into kgsl_queue_submit (if present) or tu6_tile_render_begin/tu6_sysmem_render_begin
+          submit_hooked = False
+          if os.path.isfile(kgsl_cc):
+              with open(kgsl_cc, "r", encoding="utf-8") as f:
+                  ktxt2 = f.read()
+              m_ks = re.search(r'(\b\w*queue_submit\w*\s*\([^;{}]*?\)\s*\{)', ktxt2, re.DOTALL)
+              if m_ks and "tu_a735_maybe_log" not in ktxt2:
+                  ktxt2 = 'extern "C" void tu_a735_maybe_log(void);\n' + ktxt2[:m_ks.end()] + '\n   tu_a735_maybe_log();' + ktxt2[m_ks.end():]
+                  with open(kgsl_cc, "w", encoding="utf-8") as f:
+                      f.write(ktxt2)
+                  submit_hooked = True
+                  print(f"[APPLIED] TU_A735_TRACE hooked in {kgsl_cc} ({m_ks.group(1).splitlines()[0]}).")
 
           dev_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_device.cc"
           if os.path.isfile(dev_cc):
@@ -481,13 +496,14 @@ jobs:
               for fn_name, var_name in (("tu6_tile_render_begin", "tu_a735_gmem_cnt"), ("tu6_sysmem_render_begin", "tu_a735_sysmem_cnt")):
                   m_rb = re.search(rf'({fn_name}\s*\([^)]*\)\s*\{{)', cmd_txt, re.DOTALL)
                   if m_rb:
-                      cmd_txt = cmd_txt[:m_rb.end()] + f'\n   __atomic_fetch_add(&{var_name}, 1, __ATOMIC_RELAXED);' + cmd_txt[m_rb.end():]
+                      extra_call = "" if submit_hooked else "\n   tu_a735_maybe_log();"
+                      cmd_txt = cmd_txt[:m_rb.end()] + f'\n   __atomic_fetch_add(&{var_name}, 1, __ATOMIC_RELAXED);' + extra_call + cmd_txt[m_rb.end():]
                       cmd_changed = True
               if cmd_changed:
-                  cmd_txt = 'extern "C" { extern uint64_t tu_a735_gmem_cnt; extern uint64_t tu_a735_sysmem_cnt; }\n' + cmd_txt
+                  cmd_txt = 'extern "C" { extern uint64_t tu_a735_gmem_cnt; extern uint64_t tu_a735_sysmem_cnt; void tu_a735_maybe_log(void); }\n' + cmd_txt
                   with open(cmd_cc, "w", encoding="utf-8") as f:
                       f.write(cmd_txt)
-                  print("[APPLIED] TU_A735_TRACE GMEM/Sysmem pass counters in tu_cmd_buffer.cc.")
+                  print(f"[APPLIED] TU_A735_TRACE GMEM/Sysmem pass counters in tu_cmd_buffer.cc (periodic_hook={not submit_hooked}).")
 
           with open(cs_cc, "r", encoding="utf-8") as f:
               ctxt = f.read()
