@@ -1,0 +1,260 @@
+name: Build VKD3D-Proton 3.1 ARM64EC (.wcp) for Snapdragon 8s Gen 3
+
+on:
+  workflow_dispatch:
+    inputs:
+      vkd3d_tag:
+        description: "VKD3D-Proton git tag"
+        required: true
+        default: "v3.1"
+      enable_lto:
+        description: "Enable ThinLTO (-flto=thin) for cross-file inlining"
+        type: boolean
+        default: true
+      silence_swapchain_spam:
+        description: "Patch out vkd3d_waiting_event_signal / frame latency ERR spam"
+        type: boolean
+        default: true
+      create_release:
+        description: "Create GitHub Release for easy phone download"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-vkd3d-arm64ec:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git curl xz-utils tar zstd python3 meson ninja-build glslang-tools
+
+      - name: Setup llvm-mingw (ARM64EC + i686 UCRT toolchain)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          LLVM_URL=$(gh api repos/mstorsjo/llvm-mingw/releases/latest \
+            | python3 -c "import sys, json; assets = json.load(sys.stdin)['assets']; print(next(a['browser_download_url'] for a in assets if 'ucrt-ubuntu' in a['name'] and 'x86_64.tar.xz' in a['name']))")
+          echo "Downloading $LLVM_URL"
+          curl -fSL "$LLVM_URL" -o /tmp/llvm-mingw.tar.xz
+          mkdir -p "$HOME/llvm-mingw"
+          tar -xf /tmp/llvm-mingw.tar.xz -C "$HOME/llvm-mingw" --strip-components=1
+          rm -f /tmp/llvm-mingw.tar.xz
+          echo "$HOME/llvm-mingw/bin" >> "$GITHUB_PATH"
+          "$HOME/llvm-mingw/bin/arm64ec-w64-mingw32-gcc" --version
+
+      - name: Clone VKD3D-Proton (${{ inputs.vkd3d_tag }})
+        run: |
+          git clone --recursive --depth 1 --branch "${{ inputs.vkd3d_tag }}" \
+            https://github.com/HansKristian-Work/vkd3d-proton.git vkd3d-proton
+
+      - name: Fix modern libc++ headers if needed (missing <exception>)
+        run: |
+          python3 - << 'PY'
+          import pathlib
+
+          patched = 0
+          for path in pathlib.Path("vkd3d-proton").rglob("*"):
+              if path.suffix not in (".hpp", ".h", ".cpp"):
+                  continue
+              text = path.read_text(encoding="utf-8", errors="ignore")
+              if "std::terminate" in text and "<exception>" not in text:
+                  path.write_text("#include <exception>\n" + text, encoding="utf-8")
+                  print(f"Added <exception> to {path}")
+                  patched += 1
+          print(f"Total header fixes: {patched}")
+          PY
+
+      - name: Apply Snapdragon 8s Gen 3 tweaks
+        if: ${{ inputs.silence_swapchain_spam }}
+        run: |
+          python3 - << 'PY'
+          import pathlib
+
+          root = pathlib.Path("vkd3d-proton/libs/vkd3d")
+          targets = [
+              ('ERR("Failed to signal event, hr #%x.\\n"', 'TRACE("Failed to signal event, hr #%x.\\n"'),
+              ('ERR("Failed to enqueue frame latency event, hr %#x.\\n"', 'TRACE("Failed to enqueue frame latency event, hr %#x.\\n"'),
+          ]
+          patched = 0
+          for path in root.rglob("*.c"):
+              text = path.read_text(encoding="utf-8", errors="ignore")
+              updated = text
+              for old, new in targets:
+                  if old in updated:
+                      updated = updated.replace(old, new)
+                      patched += 1
+              if updated != text:
+                  path.write_text(updated, encoding="utf-8")
+                  print(f"Patched {path}")
+          print(f"Total replacements applied: {patched}")
+          PY
+
+      - name: Create Meson cross-files (ARM64EC tuned for 8s Gen 3 + i686)
+        run: |
+          if [ "${{ inputs.enable_lto }}" = "true" ]; then
+            LTO_FLAG="', '-flto=thin"
+            LTO_LINK="', '-flto=thin', '-Wl,--lto-O3"
+          else
+            LTO_FLAG=""
+            LTO_LINK=""
+          fi
+
+          cat > vkd3d-proton/build-arm64ec-8sg3.txt << EOF
+          [binaries]
+          c = 'arm64ec-w64-mingw32-gcc'
+          cpp = 'arm64ec-w64-mingw32-g++'
+          ar = 'llvm-ar'
+          strip = 'llvm-strip'
+          widl = 'arm64ec-w64-mingw32-widl'
+          windres = 'arm64ec-w64-mingw32-windres'
+
+          [built-in options]
+          c_args = ['-O3', '-DNDEBUG', '-march=armv8.4-a+lse+rcpc+fp16+dotprod+flagm', '-mtune=cortex-a720', '-fno-math-errno', '-fno-trapping-math', '-ffunction-sections', '-fdata-sections${LTO_FLAG}']
+          cpp_args = ['-O3', '-DNDEBUG', '-march=armv8.4-a+lse+rcpc+fp16+dotprod+flagm', '-mtune=cortex-a720', '-fno-math-errno', '-fno-trapping-math', '-ffunction-sections', '-fdata-sections${LTO_FLAG}']
+          c_link_args = ['-fuse-ld=lld', '-static', '-static-libgcc', '-Wl,--gc-sections', '-Wl,--icf=safe', '-Wl,-O2${LTO_LINK}']
+          cpp_link_args = ['-fuse-ld=lld', '-static', '-static-libgcc', '-static-libstdc++', '-Wl,--gc-sections', '-Wl,--icf=safe', '-Wl,-O2${LTO_LINK}']
+
+          [properties]
+          needs_exe_wrapper = true
+
+          [host_machine]
+          system = 'windows'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          EOF
+
+          cat > vkd3d-proton/build-i686-llvm.txt << 'EOF'
+          [binaries]
+          c = 'i686-w64-mingw32-gcc'
+          cpp = 'i686-w64-mingw32-g++'
+          ar = 'llvm-ar'
+          strip = 'llvm-strip'
+          widl = 'i686-w64-mingw32-widl'
+          windres = 'i686-w64-mingw32-windres'
+
+          [built-in options]
+          c_args = ['-O3', '-DNDEBUG', '-fno-math-errno', '-ffunction-sections', '-fdata-sections']
+          cpp_args = ['-O3', '-DNDEBUG', '-fno-math-errno', '-ffunction-sections', '-fdata-sections']
+          c_link_args = ['-fuse-ld=lld', '-static', '-static-libgcc', '-Wl,--gc-sections', '-Wl,--icf=safe', '-Wl,-O2']
+          cpp_link_args = ['-fuse-ld=lld', '-static', '-static-libgcc', '-static-libstdc++', '-Wl,--gc-sections', '-Wl,--icf=safe', '-Wl,-O2']
+
+          [properties]
+          needs_exe_wrapper = true
+
+          [host_machine]
+          system = 'windows'
+          cpu_family = 'x86'
+          cpu = 'i686'
+          endian = 'little'
+          EOF
+
+      - name: Build VKD3D-Proton ARM64EC (64-bit)
+        working-directory: vkd3d-proton
+        run: |
+          meson setup build-arm64ec \
+            --cross-file build-arm64ec-8sg3.txt \
+            --buildtype release \
+            -Db_ndebug=true \
+            --prefix "$PWD/install-arm64ec" \
+            -Denable_tests=false \
+            -Denable_profiling=false \
+            -Denable_renderdoc=false \
+            -Denable_extras=false \
+            -Denable_trace=false \
+            -Dstrip=true
+          ninja -C build-arm64ec -j"$(nproc)" install
+
+      - name: Build VKD3D-Proton i686 (32-bit fallback)
+        working-directory: vkd3d-proton
+        run: |
+          meson setup build-i686 \
+            --cross-file build-i686-llvm.txt \
+            --buildtype release \
+            -Db_ndebug=true \
+            --prefix "$PWD/install-i686" \
+            -Denable_tests=false \
+            -Denable_profiling=false \
+            -Denable_renderdoc=false \
+            -Denable_extras=false \
+            -Denable_trace=false \
+            -Dstrip=true
+          ninja -C build-i686 -j"$(nproc)" install
+
+      - name: Package .wcp (Winlator / Bionic format)
+        run: |
+          set -euo pipefail
+          VER_CLEAN="${{ inputs.vkd3d_tag }}"
+          VER_CLEAN="${VER_CLEAN#v}"
+          PKG_NAME="vkd3d-proton-${VER_CLEAN}-8sGen3-arm64ec"
+
+          mkdir -p wcp_stage/system32 wcp_stage/syswow64
+          cp vkd3d-proton/install-arm64ec/bin/d3d12.dll wcp_stage/system32/
+          cp vkd3d-proton/install-arm64ec/bin/d3d12core.dll wcp_stage/system32/
+          cp vkd3d-proton/install-i686/bin/d3d12.dll wcp_stage/syswow64/
+          cp vkd3d-proton/install-i686/bin/d3d12core.dll wcp_stage/syswow64/
+
+          llvm-strip --strip-all \
+            wcp_stage/system32/d3d12.dll \
+            wcp_stage/system32/d3d12core.dll \
+            wcp_stage/syswow64/d3d12.dll \
+            wcp_stage/syswow64/d3d12core.dll
+
+          cat > wcp_stage/profile.json << EOF
+          {
+            "type": "VKD3D",
+            "versionName": "${VER_CLEAN}-8sGen3-arm64ec",
+            "versionCode": 0,
+            "description": "VKD3D-Proton ${VER_CLEAN} ARM64EC (ThinLTO+LLD, Turnip suspend-resume, Present CPU fix) for Snapdragon 8s Gen 3",
+            "files": [
+              {
+                "source": "system32/d3d12.dll",
+                "target": "\${system32}/d3d12.dll"
+              },
+              {
+                "source": "system32/d3d12core.dll",
+                "target": "\${system32}/d3d12core.dll"
+              },
+              {
+                "source": "syswow64/d3d12.dll",
+                "target": "\${syswow64}/d3d12.dll"
+              },
+              {
+                "source": "syswow64/d3d12core.dll",
+                "target": "\${syswow64}/d3d12core.dll"
+              }
+            ]
+          }
+          EOF
+
+          python3 -m json.tool wcp_stage/profile.json > /dev/null
+          mkdir -p dist
+          tar --owner=0 --group=0 -C wcp_stage -cf - profile.json system32 syswow64 \
+            | zstd -19 -T0 -o "dist/${PKG_NAME}.wcp"
+
+          echo "PKG_FILE=dist/${PKG_NAME}.wcp" >> "$GITHUB_ENV"
+          echo "PKG_TAG=vkd3d-${VER_CLEAN}-8sg3-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          ls -lh "dist/${PKG_NAME}.wcp"
+
+      - name: Upload .wcp Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PKG_TAG }}
+          path: ${{ env.PKG_FILE }}
+
+      - name: Create GitHub Release (easy phone download)
+        if: ${{ inputs.create_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ env.PKG_TAG }}" "${{ env.PKG_FILE }}" \
+            --repo "${{ github.repository }}" \
+            --title "VKD3D-Proton ${{ inputs.vkd3d_tag }} ARM64EC (8s Gen 3)" \
+            --notes "ARM64EC build of VKD3D-Proton ${{ inputs.vkd3d_tag }} with ThinLTO+LLD, -Denable_trace=false, gc-sections, and armv8.4-a tuning for Snapdragon 8s Gen 3."
