@@ -6,7 +6,7 @@ name: Build DXVK Adreno 735 ARM64EC (.wcp)
 # Что вшито по умолчанию (можно переключать через workflow_dispatch):
 # - dxvk v3.0.2 + dxvk-gplasync + dxvk-binary-semaphores (включены по умолчанию)
 # - Универсальный конфиг под Adreno 735 (проверен на Crysis 3 и MiSide):
-#   * dxvk.tilerMode = False
+#   * dxvk.tilerMode = Auto (для лёгких игр; в тяжёлых можно задать dxvk.tilerMode=False)
 #   * dxvk.enableMemoryDefrag = False
 #   * dxvk.numCompilerThreads = 1
 #   * d3d11.relaxedGraphicsBarriers = true
@@ -206,11 +206,6 @@ jobs:
           # Универсальный конфиг Adreno 735 (проверен на Crysis 3 и MiSide)
           replace_option_default(
               Path("src/dxvk/dxvk_options.cpp"),
-              "dxvk.tilerMode",
-              lambda t, _: "Tristate::False" if "Tristate" in t else "false",
-          )
-          replace_option_default(
-              Path("src/dxvk/dxvk_options.cpp"),
               "dxvk.enableMemoryDefrag",
               lambda t, _: "Tristate::False" if "Tristate" in t else "false",
               required=False,
@@ -323,7 +318,7 @@ jobs:
             "type": "DXVK",
             "versionName": "${VER_NAME}",
             "versionCode": 1,
-            "description": "Custom DXVK ${VER_NAME} (ARM64EC + x86, A735 Universal: NoTiler/NoDefrag/RelaxedGfx/Tess${DEFAULT_MAX_TESS})",
+            "description": "Custom DXVK ${VER_NAME} (ARM64EC + x86, A735 Balanced: BinSem/TilerAuto/NoDefrag/RelaxedGfx/Tess${DEFAULT_MAX_TESS})",
             "files": [
               { "source": "system32/d3d8.dll", "target": "\${system32}/d3d8.dll" },
               { "source": "system32/d3d9.dll", "target": "\${system32}/d3d9.dll" },
