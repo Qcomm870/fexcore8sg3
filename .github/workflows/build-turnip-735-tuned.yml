@@ -424,13 +424,10 @@ jobs:
                       ind, call_stmt, req_var = m_dc.group(1), m_dc.group(2), m_dc.group(3)
                       pre = (
                           f"{ind}a735_init_kgsl_pwr();\n"
-                          f"{ind}if (a735_kgsl_pwr_mode == 2) {req_var}.flags |= KGSL_CONTEXT_PWR_CONSTRAINT;\n"
-                          f"{ind}#ifdef KGSL_CONTEXT_PRIORITY_MASK\n"
-                          f"{ind}if (a735_kgsl_pwr_mode >= 1) {{ {req_var}.flags = ({req_var}.flags & ~KGSL_CONTEXT_PRIORITY_MASK) | (2u << KGSL_CONTEXT_PRIORITY_SHIFT); }}\n"
-                          f"{ind}#endif\n"
+                          f"{ind}if (a735_kgsl_pwr_mode >= 1) {req_var}.flags |= KGSL_CONTEXT_PWR_CONSTRAINT;\n"
                       )
                       post = (
-                          f"\n{ind}if (a735_kgsl_pwr_mode == 2 && {req_var}.drawctxt_id) {{\n"
+                          f"\n{ind}if (a735_kgsl_pwr_mode >= 1 && {req_var}.drawctxt_id) {{\n"
                           f"{ind}   a735_kgsl_ctx = {req_var}.drawctxt_id;\n"
                           f"{ind}   a735_apply_pwr_max(a735_kgsl_fd, a735_kgsl_ctx);\n"
                           f"{ind}}}"
