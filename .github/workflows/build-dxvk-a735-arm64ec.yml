@@ -8,6 +8,7 @@ name: Build DXVK Adreno 735 ARM64EC (.wcp)
 # - d3d11.maxTessFactor = 16
 # - dxvk.numCompilerThreads = 2 (снижает конкуренцию с игровыми потоками и троттлинг CPU под FEX)
 # - dxvk.enableMemoryDefrag = False (исключает блокировки аллокатора и фризы на UMA при стриминге)
+# - dxvk.trackPipelineLifetime = True (выгружает неиспользуемые пайплайны для экономии ОЗУ)
 # - d3d11.relaxedGraphicsBarriers = True (уменьшает разрывы GMEM между графикой и UAV)
 # - DxvkCsChunkSize = 16384 (стоковый размер без пузырей в CS thread)
 # - dxvk.tilerMode = Auto по умолчанию (можно переключить через workflow_dispatch для тестов)
@@ -241,6 +242,14 @@ jobs:
               required=False,
           )
 
+
+          # Выгружаем неиспользуемые пайплайны, чтобы не переполнять ОЗУ в тяжелых играх
+          replace_option_default(
+              dxvk_opts,
+              "dxvk.trackPipelineLifetime",
+              lambda t, _: "Tristate::True",
+              required=False,
+          )
 
           # Ослабленные графические UAV-барьеры для удержания GMEM
           replace_option_default(
