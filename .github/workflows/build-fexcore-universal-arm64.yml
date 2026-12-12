@@ -24,7 +24,7 @@ on:
           - glibc
         default: 'bionic'
       cpu_target:
-        description: 'Целевой профиль ISA: universal (ARMv8.2+A720) или sd8sg3 (ARMv9+Cortex-X4)'
+        description: 'Целевой профиль ISA: universal (ARMv8.2+A720) или sd8sg3 (ARMv8.2+Cortex-X4 без SVE)'
         type: choice
         options:
           - universal
@@ -283,7 +283,7 @@ jobs:
           [ -f "$TOOLCHAIN" ] || TOOLCHAIN="$PWD/toolchain_mingw.cmake"
 
           if [ "${CPU_TARGET:-universal}" = "sd8sg3" ]; then
-            ARCH_FLAGS="-march=armv9-a+fp16+dotprod+crypto -mtune=cortex-x4"
+            ARCH_FLAGS="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-x4"
           else
             ARCH_FLAGS="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720"
           fi
@@ -340,7 +340,7 @@ jobs:
           fi
 
           if [ "${CPU_TARGET:-universal}" = "sd8sg3" ]; then
-            UNIX_ARCH="-march=armv9-a+fp16+dotprod+crypto -mtune=cortex-x4"
+            UNIX_ARCH="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-x4"
           else
             UNIX_ARCH="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720"
           fi
