@@ -5,8 +5,14 @@ name: Build DXVK Adreno 735 ARM64EC (.wcp)
 #
 # Что вшито по умолчанию (можно переключать через workflow_dispatch):
 # - dxvk v3.0.2 + dxvk-gplasync + dxvk-binary-semaphores (включены по умолчанию)
-# - Вшитый дефолт под Adreno 735:
+# - Оптимизации под Adreno 735 (GMEM 1.5-2 МБ + энергоэффективность):
 #   * d3d11.maxTessFactor = 16
+#   * dxvk.tilerMode = True (снижает дробление render pass и мелкие vkQueueSubmit)
+#   * dxvk.numCompilerThreads = 4 (не будит все 8 ядер / X4 при компиляции шейдеров)
+#   * dxvk.enableMemoryDefrag = False (отключает фоновую дефрагментацию на UMA)
+#   * d3d11.relaxedGraphicsBarriers = True (уменьшает разрывы GMEM между графикой и UAV)
+#   * DxvkCsChunkSize = 32768 (укрупняет CS-чанки, снижая wake-up циклы CPU)
+#   * ARM64EC: -mtune=cortex-a720, gc-sections, --icf=safe, -Db_ndebug=true (без -fomit-frame-pointer и -Dcpp_rtti=false)
 
 on:
   workflow_dispatch:
@@ -28,7 +34,7 @@ on:
         type: boolean
         default: true
       bake_a735_defaults:
-        description: 'Вшить универсальные дефолты под Adreno 735 в исходники DXVK'
+        description: 'Вшить оптимизации под Adreno 735 (tilerMode, CS chunk 32K, компилятор, барьеры)'
         type: boolean
         default: true
       max_tess_factor:
@@ -135,8 +141,6 @@ jobs:
           p = Path("src/dxvk/dxvk_queue.cpp")
           text = p.read_text(encoding="utf-8")
 
-          # Если в патче условие == "1", меняем на != "0", чтобы binsem работал по умолчанию,
-          # а DXVK_DISABLE_TIMELINE_SEMAPHORES=0 возвращал timeline semaphores.
           pattern = re.compile(
               r'(env::getEnvVar\(\s*"DXVK_DISABLE_TIMELINE_SEMAPHORES"\s*\)\s*)==\s*"1"'
           )
@@ -198,15 +202,65 @@ jobs:
               path.write_text(updated, encoding="utf-8")
               print(f"[PATCHED] {path}: {key} ({opt_type}) {old_default} -> {new_default}")
 
-          # Вшитый дефолт Adreno 735
+          dxvk_opts = Path("src/dxvk/dxvk_options.cpp")
+          d3d11_opts = Path("src/d3d11/d3d11_options.cpp")
+
           if max_tess > 0:
               replace_option_default(
-                  Path("src/d3d11/d3d11_options.cpp"),
+                  d3d11_opts,
                   "d3d11.maxTessFactor",
                   lambda t, _: str(max_tess),
               )
+
+          # Удержание рендер-пассов в GMEM и снижение частоты мелких vkQueueSubmit
+          replace_option_default(
+              dxvk_opts,
+              "dxvk.tilerMode",
+              lambda t, _: "Tristate::True",
+              required=False,
+          )
+
+          # Ограничение потоков компилятора шейдеров (не будит все 8 ядер / X4 одновременно)
+          replace_option_default(
+              dxvk_opts,
+              "dxvk.numCompilerThreads",
+              lambda t, _: "4",
+              required=False,
+          )
+
+          # Отключение фоновой дефрагментации памяти на UMA (Adreno 735)
+          replace_option_default(
+              dxvk_opts,
+              "dxvk.enableMemoryDefrag",
+              lambda t, _: "Tristate::False",
+              required=False,
+          )
+
+          # Ослабленные графические UAV-барьеры для удержания GMEM
+          replace_option_default(
+              d3d11_opts,
+              "d3d11.relaxedGraphicsBarriers",
+              lambda t, _: "true",
+              required=False,
+          )
+
+          # Укрупнение CS-чанков (16 KB -> 32 KB): меньше wake-up циклов на Cortex-A720/X4
+          cs_h = Path("src/dxvk/dxvk_cs.h")
+          if cs_h.exists():
+              cs_txt = cs_h.read_text(encoding="utf-8")
+              cs_new, n_cs = re.subn(
+                  r'(DxvkCsChunkSize\s*=\s*)16384\b',
+                  r'\g<1>32768',
+                  cs_txt,
+                  count=1,
+              )
+              if n_cs == 1:
+                  cs_h.write_text(cs_new, encoding="utf-8")
+                  print("[PATCHED] src/dxvk/dxvk_cs.h: DxvkCsChunkSize 16384 -> 32768")
+              else:
+                  print("[WARN] DxvkCsChunkSize = 16384 not found in src/dxvk/dxvk_cs.h")
           EOF
-          git diff -- src/d3d11/d3d11_options.cpp || true
+          git diff -- src/dxvk/dxvk_options.cpp src/d3d11/d3d11_options.cpp src/dxvk/dxvk_cs.h || true
 
       - name: Generate Meson cross files
         run: |
@@ -226,8 +280,10 @@ jobs:
           endian = 'little'
 
           [built-in options]
-          c_args = ['-O3', '-march=armv8.2-a+dotprod+fp16', '-pipe']
-          cpp_args = ['-O3', '-march=armv8.2-a+dotprod+fp16', '-pipe']
+          c_args = ['-O3', '-march=armv8.2-a+dotprod+fp16', '-mtune=cortex-a720', '-ffunction-sections', '-fdata-sections', '-fno-math-errno', '-fno-trapping-math', '-pipe']
+          cpp_args = ['-O3', '-march=armv8.2-a+dotprod+fp16', '-mtune=cortex-a720', '-ffunction-sections', '-fdata-sections', '-fno-math-errno', '-fno-trapping-math', '-pipe']
+          c_link_args = ['-fuse-ld=lld', '-Wl,--gc-sections', '-Wl,--icf=safe', '-Wl,-O2']
+          cpp_link_args = ['-fuse-ld=lld', '-Wl,--gc-sections', '-Wl,--icf=safe', '-Wl,-O2']
           EOF
 
           cat << 'EOF' > /tmp/cross-x86.txt
@@ -246,8 +302,10 @@ jobs:
           endian = 'little'
 
           [built-in options]
-          c_args = ['-O3', '-march=pentium4', '-mtune=generic', '-pipe']
-          cpp_args = ['-O3', '-march=pentium4', '-mtune=generic', '-pipe']
+          c_args = ['-O3', '-march=pentium4', '-mtune=generic', '-ffunction-sections', '-fdata-sections', '-fno-math-errno', '-fno-trapping-math', '-pipe']
+          cpp_args = ['-O3', '-march=pentium4', '-mtune=generic', '-ffunction-sections', '-fdata-sections', '-fno-math-errno', '-fno-trapping-math', '-pipe']
+          c_link_args = ['-fuse-ld=lld', '-Wl,--gc-sections', '-Wl,--icf=safe', '-Wl,-O2']
+          cpp_link_args = ['-fuse-ld=lld', '-Wl,--gc-sections', '-Wl,--icf=safe', '-Wl,-O2']
           EOF
 
       - name: Build DXVK (ARM64EC)
@@ -255,6 +313,7 @@ jobs:
           meson setup build-arm64ec dxvk \
             --cross-file /tmp/cross-arm64ec.txt \
             --buildtype=release \
+            -Db_ndebug=true \
             -Dstrip=true \
             --prefix=/tmp/out-arm64ec
           ninja -C build-arm64ec -j"$(nproc)"
@@ -265,6 +324,7 @@ jobs:
           meson setup build-x86 dxvk \
             --cross-file /tmp/cross-x86.txt \
             --buildtype=release \
+            -Db_ndebug=true \
             -Dstrip=true \
             --prefix=/tmp/out-x86
           ninja -C build-x86 -j"$(nproc)"
@@ -297,7 +357,7 @@ jobs:
             "type": "DXVK",
             "versionName": "${VER_NAME}",
             "versionCode": 1,
-            "description": "Custom DXVK ${VER_NAME} (ARM64EC + x86, A735 Clean: BinSem/Tess${DEFAULT_MAX_TESS})",
+            "description": "Custom DXVK ${VER_NAME} (ARM64EC + x86, A735 GMEM/Power Opt: Tiler/CS32K/BinSem/Tess${DEFAULT_MAX_TESS})",
             "files": [
               { "source": "system32/d3d8.dll", "target": "\${system32}/d3d8.dll" },
               { "source": "system32/d3d9.dll", "target": "\${system32}/d3d9.dll" },
