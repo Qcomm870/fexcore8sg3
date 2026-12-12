@@ -11,7 +11,6 @@ name: Build DXVK Adreno 735 ARM64EC (.wcp)
 #   * dxvk.numCompilerThreads = 1
 #   * d3d11.relaxedGraphicsBarriers = true
 #   * d3d11.maxTessFactor = 16
-#   * dxgi.emulateUMA = true
 #   (без d3d11.cachedDynamicResources по умолчанию — чтобы не душить GPU-bound игры)
 
 on:
@@ -232,13 +231,8 @@ jobs:
                   "d3d11.maxTessFactor",
                   lambda t, _: str(max_tess),
               )
-          replace_option_default(
-              Path("src/dxgi/dxgi_options.cpp"),
-              "dxgi.emulateUMA",
-              lambda t, _: "Tristate::True" if "Tristate" in t else "true",
-          )
           EOF
-          git diff -- src/dxvk/dxvk_options.cpp src/d3d11/d3d11_options.cpp src/dxgi/dxgi_options.cpp || true
+          git diff -- src/dxvk/dxvk_options.cpp src/d3d11/d3d11_options.cpp || true
 
       - name: Generate Meson cross files
         run: |
@@ -329,7 +323,7 @@ jobs:
             "type": "DXVK",
             "versionName": "${VER_NAME}",
             "versionCode": 1,
-            "description": "Custom DXVK ${VER_NAME} (ARM64EC + x86, A735 Universal: UMA/NoTiler/NoDefrag/Tess${DEFAULT_MAX_TESS})",
+            "description": "Custom DXVK ${VER_NAME} (ARM64EC + x86, A735 Universal: NoTiler/NoDefrag/RelaxedGfx/Tess${DEFAULT_MAX_TESS})",
             "files": [
               { "source": "system32/d3d8.dll", "target": "\${system32}/d3d8.dll" },
               { "source": "system32/d3d9.dll", "target": "\${system32}/d3d9.dll" },
