@@ -367,7 +367,8 @@ jobs:
               with open(kgsl_cc, "r", encoding="utf-8") as f:
                   ktxt = f.read()
               if "a735_kgsl_pwr_mode" not in ktxt:
-                  pwr_helper = """
+                  import textwrap
+                  pwr_helper = textwrap.dedent("""
                   #include <stdint.h>
                   #include <stdlib.h>
                   #include <string.h>
@@ -377,6 +378,9 @@ jobs:
                   #endif
                   #ifndef KGSL_CONTEXT_PWR_CONSTRAINT
                   #define KGSL_CONTEXT_PWR_CONSTRAINT 0x00001000
+                  #endif
+                  #ifndef IOCTL_KGSL_SETPROPERTY
+                  #define IOCTL_KGSL_SETPROPERTY _IOW(KGSL_IOC_TYPE, 0x32, struct kgsl_device_getproperty)
                   #endif
                   struct a735_kgsl_pwr_constraint {
                      uint32_t type;
@@ -407,8 +411,14 @@ jobs:
                      if ((__atomic_add_fetch(&cnt, 1, __ATOMIC_RELAXED) % 1000u) == 0u)
                         a735_apply_pwr_max(a735_kgsl_fd, a735_kgsl_ctx);
                   }
-                  """
-                  ktxt = pwr_helper + "\n" + ktxt
+                  """)
+                  m_inc = re.search(r'#include\s+"msm_kgsl\.h"[^\n]*\n', ktxt)
+                  if m_inc:
+                      ktxt = ktxt[:m_inc.end()] + "\n" + pwr_helper + "\n" + ktxt[m_inc.end():]
+                  else:
+                      incs = list(re.finditer(r'^\s*#include\s+[<"][^>"]+[>"][^\n]*\n', ktxt, re.M))
+                      pos = incs[-1].end() if incs else 0
+                      ktxt = ktxt[:pos] + "\n" + pwr_helper + "\n" + ktxt[pos:]
                   m_dc = re.search(r"([ \t]*)([^\n]*IOCTL_KGSL_DRAWCTXT_CREATE\s*,\s*&(\w+)\s*\)\s*;)", ktxt)
                   if m_dc:
                       ind, call_stmt, req_var = m_dc.group(1), m_dc.group(2), m_dc.group(3)
