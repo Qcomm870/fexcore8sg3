@@ -53,6 +53,7 @@ jobs:
 
           # Pure Mesa/Freedreno/IR3 A735 optimizations
           python3 - << 'EOF'
+          import glob
           import os
           import re
           import subprocess
@@ -60,7 +61,7 @@ jobs:
           fs_fast_math = os.environ.get("FS_FAST_MATH", "0") == "1"
           enable_perfetto = os.environ.get("ENABLE_PERFETTO", "0") == "1"
 
-          # --- A. Skip RB_CCU_CNTL (0x8e07) in tu6_init_static_regs on A7XX (KGSL cp_protect rejects 0x8e07 even on PIPE_BR) ---
+          # --- A. Skip RB_CCU_CNTL (0x8e07) in tu6_init_static_regs on A7XX ---
           cmd_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cmd_buffer.cc"
           with open(cmd_cc, "r", encoding="utf-8") as f:
               cmd_txt = f.read()
@@ -88,9 +89,43 @@ jobs:
               )
               assert n_ccu == 1, f"RB_CCU_CNTL(A7XX, ...) matched {n_ccu} times in tu6_init_static_regs"
               cmd_txt = cmd_txt[:m_fn.start(1)] + fn_new + cmd_txt[m_fn.end(1):]
-              with open(cmd_cc, "w", encoding="utf-8") as f:
-                  f.write(cmd_txt)
               print("[APPLIED] Disabled RB_CCU_CNTL(A7XX) write in tu6_init_static_regs (fixes 0x10008e07 AHB bus error).")
+
+          # --- A2. Skip 0x8e01 (RB_CCU_CACHE_CNTL / A7XX CCU reg blocked by KGSL cp_protect in GMEM mode) ---
+          reg_8e01_names = set()
+          for reg_xml in glob.glob("wn-drivers/mesa_ref/src/freedreno/registers/**/*.xml", recursive=True):
+              try:
+                  with open(reg_xml, "r", encoding="utf-8", errors="ignore") as rf:
+                      rtxt = rf.read()
+                  for m_reg in re.finditer(r'<reg32[^>]*offset="0x8[eE]01"[^>]*name="([^"]+)"', rtxt):
+                      reg_8e01_names.add(m_reg.group(1))
+                  for m_reg in re.finditer(r'<reg32[^>]*name="([^"]+)"[^>]*offset="0x8[eE]01"', rtxt):
+                      reg_8e01_names.add(m_reg.group(1))
+              except OSError:
+                  pass
+          if not reg_8e01_names:
+              reg_8e01_names.add("RB_CCU_CACHE_CNTL")
+          print(f"[INFO] 0x8e01 register candidates: {sorted(reg_8e01_names)}")
+
+          if "a735_skip_0x8e01" not in cmd_txt:
+              total_8e01 = 0
+              for rname in sorted(reg_8e01_names):
+                  cmd_txt, n_8e01 = re.subn(
+                      rf'([ \t]*)(tu_cs_emit_regs\s*\(\s*cs\s*,\s*{re.escape(rname)}\s*\(\s*A7XX\b[^;]*?\)\s*\)\s*;)',
+                      lambda m: (
+                          f"{m.group(1)}/* a735_skip_0x8e01: KGSL cp_protect blocks 0x8e01 on A735 (fixes aw:N in GMEM) */\n"
+                          f"{m.group(1)}if (false) {{\n"
+                          f"{m.group(1)}   {m.group(2)}\n"
+                          f"{m.group(1)}}}"
+                      ),
+                      cmd_txt,
+                      flags=re.DOTALL,
+                  )
+                  total_8e01 += n_8e01
+              print(f"[APPLIED] Disabled {total_8e01} A7XX write(s) to 0x8e01 ({sorted(reg_8e01_names)}) in tu_cmd_buffer.cc.")
+
+          with open(cmd_cc, "w", encoding="utf-8") as f:
+              f.write(cmd_txt)
 
           # --- B. 256KB minimum grow BO size in tu_cs_init (reduces BO alloc ioctls) ---
           cs_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cs.cc"
@@ -445,7 +480,7 @@ jobs:
                   with open(kgsl_cc, "w", encoding="utf-8") as f:
                       f.write(ktxt)
 
-          # --- G2. Zero-overhead TU_A735_TRACE=1 runtime tracer (logs to logcat only when TU_A735_TRACE=1) ---
+          # --- G2. Zero-overhead TU_A735_TRACE=1 runtime tracer ---
           q_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_queue.cc"
           if os.path.isfile(q_cc):
               with open(q_cc, "r", encoding="utf-8") as f:
@@ -543,9 +578,13 @@ jobs:
                       f.write(ctxt)
                   print("[APPLIED] TU_A735_TRACE CS grow counter in tu_cs.cc.")
 
-          # --- I. Diagnostics ---
+          # --- I. Diagnostics (including tu_autotune.cc weights for next-step tuning) ---
           print("=== git diff --stat (active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
+          at_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_autotune.cc"
+          if os.path.isfile(at_cc):
+              print("=== tu_autotune.cc (profiled / fallback_use_bypass) ===")
+              print(subprocess.run(["grep", "-n", "-C", "5", "-E", "fallback_use_bypass|profiled|TU_AUTOTUNE", at_cc], capture_output=True, text=True).stdout[:3500])
           EOF
 
       - name: Build & Collect Optimized A735 ZIP (Stock Devfreq, Pure Turnip)
