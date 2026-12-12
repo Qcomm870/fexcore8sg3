@@ -300,8 +300,8 @@ jobs:
                   f.write(txt_new)
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
-          # --- G. Default 2G shader cache + prefer_gmem only when TU_AUTOTUNE_ALGO is unset ---
-          # Respects explicit TU_AUTOTUNE_ALGO=profiled (for heavy CPU-bound games) or prefer_gmem (for lighter games)
+          # --- G. Default 2G shader cache + profiled_imm + big_gmem only when unset ---
+          # Respects explicit TU_AUTOTUNE_ALGO (e.g. prefer_gmem for lighter games) and TU_AUTOTUNE_FLAGS
           kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
           if os.path.isfile(kgsl_cc):
               with open(kgsl_cc, "r", encoding="utf-8") as f:
@@ -316,13 +316,17 @@ jobs:
               setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 0);
               const char *algo = getenv("TU_AUTOTUNE_ALGO");
               if (!algo || !algo[0]) {
-                  setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 0);
+                  setenv("TU_AUTOTUNE_ALGO", "profiled_imm", 0);
+              }
+              const char *flags = getenv("TU_AUTOTUNE_FLAGS");
+              if (!flags || !flags[0]) {
+                  setenv("TU_AUTOTUNE_FLAGS", "big_gmem", 0);
               }
           }
           """
                   with open(kgsl_cc, "w", encoding="utf-8") as f:
                       f.write(ktxt)
-                  print(f"[APPLIED] Default shader cache (2G) and fallback TU_AUTOTUNE_ALGO=prefer_gmem (respects env) in {kgsl_cc}.")
+                  print(f"[APPLIED] Default shader cache (2G) + fallback TU_AUTOTUNE_ALGO=profiled_imm & TU_AUTOTUNE_FLAGS=big_gmem (respects env) in {kgsl_cc}.")
 
           # --- H. Inject stable NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true) ---
           bt_sh = "wn-drivers/build_turnip.sh"
