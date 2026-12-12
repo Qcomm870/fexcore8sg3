@@ -13,9 +13,9 @@ on:
   workflow_dispatch:
     inputs:
       fex_ref:
-        description: 'Тег, ветка или коммит FEX-Emu (например FEX-2612 или main)'
+        description: 'Тег, ветка или коммит FEX-Emu (например FEX-2611.1 или FEX-2612)'
         required: false
-        default: 'FEX-2612'
+        default: 'FEX-2611.1'
       unixlib_libc:
         description: 'Тип libc для unixlib (.so): bionic для Winlator-Ludashi/Bionic, glibc для Linux Proton'
         type: choice
@@ -37,6 +37,10 @@ on:
           - balanced
           - max_fps
         default: 'balanced'
+      patch_pause_isb:
+        description: 'Заменять Pause/Yield на isb() (быстрее spinlock, но выше жор CPU в простое)'
+        type: boolean
+        default: false
       enable_fex_logging:
         description: 'Логирование FEX (для замеров через GameProf.sh НЕ нужно — оставляй false)'
         type: boolean
@@ -68,9 +72,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'universal' }}-${{ github.run_id }}
+          key: ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2611.1' }}-${{ github.event.inputs.cpu_target || 'universal' }}-${{ github.run_id }}
           restore-keys: |
-            ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'universal' }}-
+            ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2611.1' }}-${{ github.event.inputs.cpu_target || 'universal' }}-
             ccache-fex-
 
       - name: Setup llvm-mingw (ARM64EC + AArch64 PE toolchain)
@@ -88,7 +92,7 @@ jobs:
       - name: Clone FEX-Emu
         run: |
           set -euo pipefail
-          REF="${{ github.event.inputs.fex_ref || 'FEX-2612' }}"
+          REF="${{ github.event.inputs.fex_ref || 'FEX-2611.1' }}"
           git clone --depth 1 --branch "$REF" --recurse-submodules --shallow-submodules \
             https://github.com/FEX-Emu/FEX.git source || {
               git clone --recurse-submodules https://github.com/FEX-Emu/FEX.git source
@@ -120,6 +124,7 @@ jobs:
             echo "CPU_TARGET=${CPU_TARGET}"
             echo "PERF_PROFILE=${PROFILE}"
             echo "LOG_ENABLED=${LOG_ENABLED}"
+            echo "PATCH_PAUSE_ISB=${{ github.event.inputs.patch_pause_isb || 'false' }}"
           } >> "$GITHUB_ENV"
 
           if grep -q 'set(GIT_DESCRIBE_STRING "FEX-${OVERRIDE_VERSION}")' source/CMakeLists.txt; then
@@ -195,7 +200,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - << 'PY'
-          import pathlib, re
+          import os, pathlib, re
 
           root = pathlib.Path("source")
 
@@ -227,7 +232,10 @@ jobs:
                   s2,
               )
               return s2
-          patch_file("FEXCore/Source/Interface/Core/JIT/MiscOps.cpp", patch_jit_pause, "JIT Pause/Yield -> isb()")
+          if os.environ.get("PATCH_PAUSE_ISB", "false") == "true":
+              patch_file("FEXCore/Source/Interface/Core/JIT/MiscOps.cpp", patch_jit_pause, "JIT Pause/Yield -> isb()")
+          else:
+              print("[SKIP]  MiscOps.cpp: Pause/Yield kept stock (lower idle spinlock power)")
 
           # 2. SharedCodeBufferManager.cpp: 16MB initial CodeBuffer -> 4MB (saves VmRSS across 50+ threads)
           def patch_scbm(s):
@@ -355,7 +363,7 @@ jobs:
             echo "Using Android NDK: $NDK"
 
             python3 - << 'PY'
-          import pathlib, re
+          import os, pathlib, re
 
           cm = pathlib.Path("source/Source/Windows/UnixLib/CMakeLists.txt")
           if cm.exists():
