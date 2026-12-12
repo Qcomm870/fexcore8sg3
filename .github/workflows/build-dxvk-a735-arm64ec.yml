@@ -6,7 +6,8 @@ name: Build DXVK Adreno 735 ARM64EC (.wcp)
 # Оптимизации под Adreno 735 (баланс пикового FPS и энергоэффективности):
 # - dxvk v3.0.2 + dxvk-gplasync + dxvk-binary-semaphores (включены по умолчанию)
 # - d3d11.maxTessFactor = 16
-# - dxvk.numCompilerThreads = 2 (снижает конкуренцию с игровыми потоками и троттлинг CPU под FEX)
+# - dxvk.numCompilerThreads = 1 (минимум конкуренции с игровыми потоками и нагрева CPU под FEX)
+# - d3d11.maxFrameLatency = 2 (ограничивает очередь кадров для снижения нагрева и фризов)
 # - dxvk.enableMemoryDefrag = False (исключает блокировки аллокатора и фризы на UMA при стриминге)
 # - dxvk.trackPipelineLifetime = False (отключает агрессивную выгрузку и перекомпиляцию пайплайнов в 32-битных играх)
 # - d3d11.relaxedGraphicsBarriers = True (уменьшает разрывы GMEM между графикой и UAV)
@@ -226,11 +227,11 @@ jobs:
                   required=False,
               )
 
-          # 2 потока компиляции: не душат игровые потоки под FEX и снижают нагрев/троттлинг CPU
+          # 1 поток компиляции: минимум конкуренции с игровыми потоками под FEX и нагрева Prime-ядра
           replace_option_default(
               dxvk_opts,
               "dxvk.numCompilerThreads",
-              lambda t, _: "2",
+              lambda t, _: "1",
               required=False,
           )
 
