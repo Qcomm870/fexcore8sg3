@@ -138,13 +138,13 @@ jobs:
           if total_8e01 == 0:
               print("[INFO] No RB_RBP_CNTL / RB_UNKNOWN_8E01 entries matched; see diagnostics below.")
 
-          # --- B. 256KB minimum grow BO size in tu_cs_init (reduces BO alloc ioctls) ---
+          # --- B. 512KB minimum grow BO size in tu_cs_init (halves KGSL BO alloc ioctls in heavy games) ---
           cs_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cs.cc"
           with open(cs_cc, "r", encoding="utf-8") as f:
               ctxt = f.read()
           ctxt_new, n_cs = re.subn(
               r'(^[ \t]*)cs->next_bo_size\s*=\s*initial_size;',
-              r'\1cs->next_bo_size = (mode == TU_CS_MODE_GROW && initial_size < 262144) ? 262144 : initial_size;',
+              r'\1cs->next_bo_size = (mode == TU_CS_MODE_GROW && initial_size < 524288) ? 524288 : initial_size;',
               ctxt,
               count=1,
               flags=re.MULTILINE,
@@ -152,7 +152,7 @@ jobs:
           assert n_cs == 1, "Failed to patch cs->next_bo_size in tu_cs.cc"
           with open(cs_cc, "w", encoding="utf-8") as f:
               f.write(ctxt_new)
-          print("[APPLIED] Raised minimum TU_CS_MODE_GROW BO size to 256KB in tu_cs.cc.")
+          print("[APPLIED] Raised minimum TU_CS_MODE_GROW BO size to 512KB in tu_cs.cc.")
 
           # --- C. Inspect & tune FD735 in freedreno_devices.py (preserve silicon errata!) ---
           with open(dev_py, "r", encoding="utf-8") as f:

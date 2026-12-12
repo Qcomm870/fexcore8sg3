@@ -6,9 +6,8 @@ name: Build DXVK Adreno 735 ARM64EC (.wcp)
 # Оптимизации под Adreno 735 (баланс пикового FPS и энергоэффективности):
 # - dxvk v3.0.2 + dxvk-gplasync + dxvk-binary-semaphores (включены по умолчанию)
 # - d3d11.maxTessFactor = 16
-# - dxvk.numCompilerThreads = 4 (быстрая фоновая компиляция в тяжелых играх)
+# - dxvk.numCompilerThreads = 2 (снижает конкуренцию с игровыми потоками и троттлинг CPU под FEX)
 # - dxvk.enableMemoryDefrag = False (исключает блокировки аллокатора и фризы на UMA при стриминге)
-# - dxvk.trackPipelineLifetime = True (освобождает неиспользуемые пайплайны/VA в 32-битных играх)
 # - d3d11.relaxedGraphicsBarriers = True (уменьшает разрывы GMEM между графикой и UAV)
 # - DxvkCsChunkSize = 16384 (стоковый размер без пузырей в CS thread)
 # - dxvk.tilerMode = Auto по умолчанию (можно переключить через workflow_dispatch для тестов)
@@ -226,11 +225,11 @@ jobs:
                   required=False,
               )
 
-          # 4 потока компиляции для быстрой допрогрузки шейдеров в тяжелых играх
+          # 2 потока компиляции: не душат игровые потоки под FEX и снижают нагрев/троттлинг CPU
           replace_option_default(
               dxvk_opts,
               "dxvk.numCompilerThreads",
-              lambda t, _: "4",
+              lambda t, _: "2",
               required=False,
           )
 
@@ -242,13 +241,6 @@ jobs:
               required=False,
           )
 
-          # Освобождаем неиспользуемые пайплайны и память (критично для 32-бит игр)
-          replace_option_default(
-              dxvk_opts,
-              "dxvk.trackPipelineLifetime",
-              lambda t, _: "Tristate::True",
-              required=False,
-          )
 
           # Ослабленные графические UAV-барьеры для удержания GMEM
           replace_option_default(
