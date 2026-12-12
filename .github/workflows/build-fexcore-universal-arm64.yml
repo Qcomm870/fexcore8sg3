@@ -13,9 +13,9 @@ on:
   workflow_dispatch:
     inputs:
       fex_ref:
-        description: 'Тег, ветка или коммит FEX-Emu (например FEX-2611.1 или main)'
+        description: 'Тег, ветка или коммит FEX-Emu (например FEX-2612 или main)'
         required: false
-        default: 'FEX-2611.1'
+        default: 'FEX-2612'
       unixlib_libc:
         description: 'Тип libc для unixlib (.so): bionic для Winlator-Ludashi/Bionic, glibc для Linux Proton'
         type: choice
@@ -23,6 +23,13 @@ on:
           - bionic
           - glibc
         default: 'bionic'
+      cpu_target:
+        description: 'Целевой профиль ISA: universal (ARMv8.2+A720) или sd8sg3 (ARMv9+Cortex-X4)'
+        type: choice
+        options:
+          - universal
+          - sd8sg3
+        default: 'universal'
       perf_profile:
         description: 'Дефолтный профиль (легко переопределяется пресетом в Winlator)'
         type: choice
@@ -57,6 +64,15 @@ jobs:
             build-essential cmake ninja-build python3 pkg-config \
             g++-aarch64-linux-gnu binutils-aarch64-linux-gnu
 
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'universal' }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'universal' }}-
+            ccache-fex-
+
       - name: Setup llvm-mingw (ARM64EC + AArch64 PE toolchain)
         run: |
           set -euo pipefail
@@ -72,7 +88,7 @@ jobs:
       - name: Clone FEX-Emu
         run: |
           set -euo pipefail
-          REF="${{ github.event.inputs.fex_ref || 'FEX-2611.1' }}"
+          REF="${{ github.event.inputs.fex_ref || 'FEX-2612' }}"
           git clone --depth 1 --branch "$REF" --recurse-submodules --shallow-submodules \
             https://github.com/FEX-Emu/FEX.git source || {
               git clone --recurse-submodules https://github.com/FEX-Emu/FEX.git source
@@ -84,6 +100,7 @@ jobs:
           COMMIT_SHORT=$(git -C source rev-parse --short HEAD)
           VER_CLEAN="${REF#FEX-}"
           LIBC="${{ github.event.inputs.unixlib_libc || 'bionic' }}"
+          CPU_TARGET="${{ github.event.inputs.cpu_target || 'universal' }}"
           PROFILE="${{ github.event.inputs.perf_profile || 'balanced' }}"
           LOG_ENABLED="${{ github.event.inputs.enable_fex_logging || 'false' }}"
           if [ "$LOG_ENABLED" = "true" ]; then
@@ -91,7 +108,7 @@ jobs:
           else
             LOG_TAG="nolog"
           fi
-          PKG_NAME="FEXCore-${VER_CLEAN}-UniARM64-r${GITHUB_RUN_NUMBER}-${PROFILE}-${LOG_TAG}-unix-${LIBC}"
+          PKG_NAME="FEXCore-${VER_CLEAN}-${CPU_TARGET}-r${GITHUB_RUN_NUMBER}-${PROFILE}-${LOG_TAG}-unix-${LIBC}"
 
           {
             echo "FEX_REF=${REF}"
@@ -100,6 +117,7 @@ jobs:
             echo "COMMIT_SHORT=${COMMIT_SHORT}"
             echo "PKG_NAME=${PKG_NAME}"
             echo "LIBC=${LIBC}"
+            echo "CPU_TARGET=${CPU_TARGET}"
             echo "PERF_PROFILE=${PROFILE}"
             echo "LOG_ENABLED=${LOG_ENABLED}"
           } >> "$GITHUB_ENV"
@@ -264,7 +282,11 @@ jobs:
           TOOLCHAIN="$PWD/Data/CMake/toolchain_mingw.cmake"
           [ -f "$TOOLCHAIN" ] || TOOLCHAIN="$PWD/toolchain_mingw.cmake"
 
-          ARCH_FLAGS="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720"
+          if [ "${CPU_TARGET:-universal}" = "sd8sg3" ]; then
+            ARCH_FLAGS="-march=armv9-a+fp16+dotprod+crypto -mtune=cortex-x4"
+          else
+            ARCH_FLAGS="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720"
+          fi
           OPT_EXTRA="-fomit-frame-pointer -ffunction-sections -fdata-sections"
 
           build_dll() {
@@ -317,7 +339,12 @@ jobs:
             exit 0
           fi
 
-          OPT_FLAGS="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720 -fomit-frame-pointer -ffunction-sections -fdata-sections -flto=thin"
+          if [ "${CPU_TARGET:-universal}" = "sd8sg3" ]; then
+            UNIX_ARCH="-march=armv9-a+fp16+dotprod+crypto -mtune=cortex-x4"
+          else
+            UNIX_ARCH="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720"
+          fi
+          OPT_FLAGS="-O3 ${UNIX_ARCH} -fomit-frame-pointer -fno-semantic-interposition -ffunction-sections -fdata-sections -flto=thin"
 
           if [ "$LIBC" = "bionic" ]; then
             NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"

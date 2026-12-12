@@ -362,6 +362,82 @@ jobs:
           assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
           print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true.")
 
+          # --- G1. Runtime KGSL power/priority switcher (TU_KGSL_PWR=stock|hiprio|max) ---
+          if os.path.isfile(kgsl_cc):
+              with open(kgsl_cc, "r", encoding="utf-8") as f:
+                  ktxt = f.read()
+              if "a735_kgsl_pwr_mode" not in ktxt:
+                  pwr_helper = """
+                  #include <stdint.h>
+                  #include <stdlib.h>
+                  #include <string.h>
+                  #include <sys/ioctl.h>
+                  #ifndef KGSL_PROP_PWR_CONSTRAINT
+                  #define KGSL_PROP_PWR_CONSTRAINT 0x12
+                  #endif
+                  #ifndef KGSL_CONTEXT_PWR_CONSTRAINT
+                  #define KGSL_CONTEXT_PWR_CONSTRAINT 0x00001000
+                  #endif
+                  struct a735_kgsl_pwr_constraint {
+                     uint32_t type;
+                     uint32_t context_id;
+                     uint64_t data;
+                     uint64_t size;
+                  };
+                  static int a735_kgsl_pwr_mode = -1;
+                  static int a735_kgsl_fd = -1;
+                  static uint32_t a735_kgsl_ctx = 0;
+                  static void a735_init_kgsl_pwr(void) {
+                     if (a735_kgsl_pwr_mode >= 0) return;
+                     const char *m = getenv("TU_KGSL_PWR");
+                     if (m && strcmp(m, "max") == 0) a735_kgsl_pwr_mode = 2;
+                     else if (m && strcmp(m, "hiprio") == 0) a735_kgsl_pwr_mode = 1;
+                     else a735_kgsl_pwr_mode = 0;
+                  }
+                  static void a735_apply_pwr_max(int fd, uint32_t ctx_id) {
+                     if (fd < 0 || !ctx_id) return;
+                     uint32_t sub_type = 1;
+                     struct a735_kgsl_pwr_constraint pwr = { 1, ctx_id, (uint64_t)(uintptr_t)&sub_type, sizeof(sub_type) };
+                     struct kgsl_device_getproperty prop = { KGSL_PROP_PWR_CONSTRAINT, &pwr, sizeof(pwr) };
+                     ioctl(fd, IOCTL_KGSL_SETPROPERTY, &prop);
+                  }
+                  static void a735_maybe_reassert_pwr(void) {
+                     if (a735_kgsl_pwr_mode != 2) return;
+                     static uint32_t cnt = 0;
+                     if ((__atomic_add_fetch(&cnt, 1, __ATOMIC_RELAXED) % 1000u) == 0u)
+                        a735_apply_pwr_max(a735_kgsl_fd, a735_kgsl_ctx);
+                  }
+                  """
+                  ktxt = pwr_helper + "\n" + ktxt
+                  m_dc = re.search(r"([ \t]*)([^\n]*IOCTL_KGSL_DRAWCTXT_CREATE\s*,\s*&(\w+)\s*\)\s*;)", ktxt)
+                  if m_dc:
+                      ind, call_stmt, req_var = m_dc.group(1), m_dc.group(2), m_dc.group(3)
+                      pre = (
+                          f"{ind}a735_init_kgsl_pwr();\n"
+                          f"{ind}if (a735_kgsl_pwr_mode == 2) {req_var}.flags |= KGSL_CONTEXT_PWR_CONSTRAINT;\n"
+                          f"{ind}#ifdef KGSL_CONTEXT_PRIORITY_MASK\n"
+                          f"{ind}if (a735_kgsl_pwr_mode >= 1) {{ {req_var}.flags = ({req_var}.flags & ~KGSL_CONTEXT_PRIORITY_MASK) | (2u << KGSL_CONTEXT_PRIORITY_SHIFT); }}\n"
+                          f"{ind}#endif\n"
+                      )
+                      post = (
+                          f"\n{ind}if (a735_kgsl_pwr_mode == 2 && {req_var}.drawctxt_id) {{\n"
+                          f"{ind}   a735_kgsl_ctx = {req_var}.drawctxt_id;\n"
+                          f"{ind}   a735_apply_pwr_max(a735_kgsl_fd, a735_kgsl_ctx);\n"
+                          f"{ind}}}"
+                      )
+                      m_fd = re.search(r"ioctl\s*\(\s*([^,]+)\s*,\s*IOCTL_KGSL_DRAWCTXT_CREATE", call_stmt)
+                      if m_fd:
+                          fd_expr = m_fd.group(1).strip()
+                          post = f"\n{ind}a735_kgsl_fd = {fd_expr};" + post
+                      ktxt = ktxt[:m_dc.start()] + pre + ind + call_stmt + post + ktxt[m_dc.end():]
+                      print("[APPLIED] Hooked TU_KGSL_PWR into IOCTL_KGSL_DRAWCTXT_CREATE in tu_knl_kgsl.cc.")
+                  m_ks2 = re.search(r"(\b\w*queue_submit\w*\s*\([^;{}]*?\)\s*\{)", ktxt, re.DOTALL)
+                  if m_ks2:
+                      ktxt = ktxt[:m_ks2.end()] + "\n   a735_maybe_reassert_pwr();" + ktxt[m_ks2.end():]
+                      print("[APPLIED] Hooked a735_maybe_reassert_pwr() into queue_submit.")
+                  with open(kgsl_cc, "w", encoding="utf-8") as f:
+                      f.write(ktxt)
+
           # --- G2. Zero-overhead TU_A735_TRACE=1 runtime tracer (logs to logcat only when TU_A735_TRACE=1) ---
           q_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_queue.cc"
           kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
