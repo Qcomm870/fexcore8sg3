@@ -6,8 +6,9 @@ name: Build DXVK Adreno 735 ARM64EC (.wcp)
 # Оптимизации под Adreno 735 (баланс пикового FPS и энергоэффективности):
 # - dxvk v3.0.2 + dxvk-gplasync + dxvk-binary-semaphores (включены по умолчанию)
 # - d3d11.maxTessFactor = 16
-# - dxvk.numCompilerThreads = 2 (не душит игровые потоки на 8-ядерном SoC при активном DXVK_ASYNC)
-# - dxvk.enableMemoryDefrag = Auto (уплотнение чанков для 32-бит игр и UMA при активном стриминге)
+# - dxvk.numCompilerThreads = 4 (быстрая фоновая компиляция в тяжелых играх)
+# - dxvk.enableMemoryDefrag = False (исключает блокировки аллокатора и фризы на UMA при стриминге)
+# - dxvk.trackPipelineLifetime = True (освобождает неиспользуемые пайплайны/VA в 32-битных играх)
 # - d3d11.relaxedGraphicsBarriers = True (уменьшает разрывы GMEM между графикой и UAV)
 # - DxvkCsChunkSize = 16384 (стоковый размер без пузырей в CS thread)
 # - dxvk.tilerMode = Auto по умолчанию (можно переключить через workflow_dispatch для тестов)
@@ -225,19 +226,27 @@ jobs:
                   required=False,
               )
 
-          # Ограничение потоков компилятора шейдеров до 2 (не душит игровые потоки на 8-ядерном SoC)
+          # 4 потока компиляции для быстрой допрогрузки шейдеров в тяжелых играх
           replace_option_default(
               dxvk_opts,
               "dxvk.numCompilerThreads",
-              lambda t, _: "2",
+              lambda t, _: "4",
               required=False,
           )
 
-          # Дефрагментация памяти в Auto (критично для 32-бит игр и стриминга на UMA)
+          # Отключаем фоновую дефрагментацию на UMA (убирает блокировки аллокатора и фризы)
           replace_option_default(
               dxvk_opts,
               "dxvk.enableMemoryDefrag",
-              lambda t, _: "Tristate::Auto",
+              lambda t, _: "Tristate::False",
+              required=False,
+          )
+
+          # Освобождаем неиспользуемые пайплайны и память (критично для 32-бит игр)
+          replace_option_default(
+              dxvk_opts,
+              "dxvk.trackPipelineLifetime",
+              lambda t, _: "Tristate::True",
               required=False,
           )
 
