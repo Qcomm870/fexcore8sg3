@@ -6,10 +6,10 @@ name: Build DXVK Adreno 735 ARM64EC (.wcp)
 # Оптимизации под Adreno 735 (баланс пикового FPS и энергоэффективности):
 # - dxvk v3.0.2 + dxvk-gplasync + dxvk-binary-semaphores (включены по умолчанию)
 # - d3d11.maxTessFactor = 16
-# - dxvk.numCompilerThreads = 4 (не будит все 8 ядер / X4 при компиляции шейдеров)
-# - dxvk.enableMemoryDefrag = False (отключает фоновую дефрагментацию на UMA)
+# - dxvk.numCompilerThreads = 2 (не душит игровые потоки на 8-ядерном SoC при активном DXVK_ASYNC)
+# - dxvk.enableMemoryDefrag = Auto (уплотнение чанков для 32-бит игр и UMA при активном стриминге)
 # - d3d11.relaxedGraphicsBarriers = True (уменьшает разрывы GMEM между графикой и UAV)
-# - DxvkCsChunkSize = 16384 (сохранен стоковый размер, чтобы не создавать задержек/пузырей в CS thread)
+# - DxvkCsChunkSize = 16384 (стоковый размер без пузырей в CS thread)
 # - dxvk.tilerMode = Auto по умолчанию (можно переключить через workflow_dispatch для тестов)
 # - ARM64EC: -mtune=cortex-a720, gc-sections, --icf=safe, -Db_ndebug=true
 
@@ -225,19 +225,19 @@ jobs:
                   required=False,
               )
 
-          # Ограничение потоков компилятора шейдеров (не будит все 8 ядер / X4 одновременно)
+          # Ограничение потоков компилятора шейдеров до 2 (не душит игровые потоки на 8-ядерном SoC)
           replace_option_default(
               dxvk_opts,
               "dxvk.numCompilerThreads",
-              lambda t, _: "4",
+              lambda t, _: "2",
               required=False,
           )
 
-          # Отключение фоновой дефрагментации памяти на UMA (Adreno 735)
+          # Дефрагментация памяти в Auto (критично для 32-бит игр и стриминга на UMA)
           replace_option_default(
               dxvk_opts,
               "dxvk.enableMemoryDefrag",
-              lambda t, _: "Tristate::False",
+              lambda t, _: "Tristate::Auto",
               required=False,
           )
 

@@ -93,7 +93,7 @@ jobs:
                   f.write(cmd_txt)
               print("[APPLIED] Disabled RB_CCU_CNTL(A7XX) write in tu6_init_static_regs (fixes 0x10008e07 AHB bus error).")
 
-          # --- A2. Skip 0x8e01 (RB_RBP_CNTL) writes across src/freedreno/vulkan (KGSL cp_protect blocks 0x8e01) ---
+          # --- A2. Skip 0x8e01 (RB_RBP_CNTL / RB_UNKNOWN_8E01) in Vulkan & freedreno_devices.py ---
           vk_files = glob.glob("wn-drivers/mesa_ref/src/freedreno/vulkan/*.cc")
           total_8e01 = 0
           for vf in vk_files:
@@ -117,8 +117,27 @@ jobs:
                       f.write(vtxt_new)
                   total_8e01 += n_8e01
                   print(f"[APPLIED] Disabled {n_8e01} write(s) to RB_RBP_CNTL (0x8e01) in {os.path.basename(vf)}.")
+
+          dev_py = "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"
+          with open(dev_py, "r", encoding="utf-8") as f:
+              dtxt = f.read()
+
+          # Remove RB_RBP_CNTL / RB_UNKNOWN_8E01 entries from raw_magic_regs or magic_regs
+          dtxt_8e01, n_raw_8e01 = re.subn(
+              r'^[ \t]*(?:\[[^\]\n]*(?:RB_RBP_CNTL|RB_UNKNOWN_8E01)[^\]\n]*\]\s*,?|(?:RB_RBP_CNTL|RB_UNKNOWN_8E01)\s*=[^\n,]+,?)[ \t]*\n',
+              '',
+              dtxt,
+              flags=re.MULTILINE,
+          )
+          if n_raw_8e01:
+              compile(dtxt_8e01, dev_py, "exec")
+              dtxt = dtxt_8e01
+              with open(dev_py, "w", encoding="utf-8") as f:
+                  f.write(dtxt)
+              total_8e01 += n_raw_8e01
+              print(f"[APPLIED] Removed {n_raw_8e01} RB_RBP_CNTL/RB_UNKNOWN_8E01 (0x8e01) entry(ies) from freedreno_devices.py.")
           if total_8e01 == 0:
-              print("[INFO] No tu_cs_emit_regs(..., RB_RBP_CNTL) matched; see diagnostics below.")
+              print("[INFO] No RB_RBP_CNTL / RB_UNKNOWN_8E01 entries matched; see diagnostics below.")
 
           # --- B. 256KB minimum grow BO size in tu_cs_init (reduces BO alloc ioctls) ---
           cs_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cs.cc"
@@ -137,7 +156,6 @@ jobs:
           print("[APPLIED] Raised minimum TU_CS_MODE_GROW BO size to 256KB in tu_cs.cc.")
 
           # --- C. Inspect & tune FD735 in freedreno_devices.py (preserve silicon errata!) ---
-          dev_py = "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"
           with open(dev_py, "r", encoding="utf-8") as f:
               dtxt = f.read()
 
@@ -284,7 +302,7 @@ jobs:
               print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
 
           # --- G. Default 2G shader cache + prefer_gmem autotuner ---
-          # Note: Use overwrite=1 ONLY if TU_AUTOTUNE_ALGO is unset or equals 'profiled' (Winlator default)
+          # Overwrite ONLY if TU_AUTOTUNE_ALGO is unset OR equals 'profiled' (Winlator default)
           kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
           if os.path.isfile(kgsl_cc):
               with open(kgsl_cc, "r", encoding="utf-8") as f:
@@ -298,14 +316,14 @@ jobs:
               setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
               setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 0);
               const char *algo = getenv("TU_AUTOTUNE_ALGO");
-              if (!algo || !algo[0]) {
+              if (!algo || !algo[0] || strcmp(algo, "profiled") == 0) {
                   setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 1);
               }
           }
           """
                   with open(kgsl_cc, "w", encoding="utf-8") as f:
                       f.write(ktxt)
-                  print(f"[APPLIED] Default shader cache (2G) and TU_AUTOTUNE_ALGO=prefer_gmem in {kgsl_cc}.")
+                  print(f"[APPLIED] Default shader cache (2G) and TU_AUTOTUNE_ALGO=prefer_gmem (overriding 'profiled') in {kgsl_cc}.")
 
           # --- H. Inject stable NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true) ---
           bt_sh = "wn-drivers/build_turnip.sh"
@@ -538,11 +556,12 @@ jobs:
              if (getenv("TU_A735_TRACE") && getenv("TU_A735_TRACE")[0] == '1') {
                 const char *td = getenv("TU_DEBUG");
                 const char *fd = getenv("FD_MESA_DEBUG");
+                const char *at = getenv("TU_AUTOTUNE_ALGO");
                 const char *sc = getenv("MESA_SHADER_CACHE_MAX_SIZE");
                 const char *pm = getenv("MESA_VK_WSI_PRESENT_MODE");
-                mesa_logi("[A735_TRACE] dev=%s TU_DEBUG=%s FD_DEBUG=%s cache=%s present=%s",
+                mesa_logi("[A735_TRACE] dev=%s AUTOTUNE=%s TU_DEBUG=%s FD_DEBUG=%s cache=%s present=%s",
                           physical_device->name ? physical_device->name : "?",
-                          td ? td : "-", fd ? fd : "-", sc ? sc : "-", pm ? pm : "-");
+                          at ? at : "-", td ? td : "-", fd ? fd : "-", sc ? sc : "-", pm ? pm : "-");
              }
              '''
                       dvtxt = '#include <stdlib.h>\n#include "util/log.h"\n' + dvtxt[:m_cd.start()] + dv_hook + dvtxt[m_cd.start():]
@@ -579,8 +598,8 @@ jobs:
           # --- I. Diagnostics ---
           print("=== git diff --stat (active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
-          print("=== All RB_RBP_CNTL sites in src/freedreno/vulkan ===")
-          print(subprocess.run(["grep", "-rn", "-C", "2", "RB_RBP_CNTL", "wn-drivers/mesa_ref/src/freedreno/vulkan/"], capture_output=True, text=True).stdout[:2500])
+          print("=== All RB_RBP_CNTL / 8E01 sites in src/freedreno ===")
+          print(subprocess.run(["grep", "-rn", "-E", "RB_RBP_CNTL|8E01|8e01", "wn-drivers/mesa_ref/src/freedreno/"], capture_output=True, text=True).stdout[:2500])
           EOF
 
       - name: Build & Collect Optimized A735 ZIP (Stock Devfreq, Pure Turnip)
