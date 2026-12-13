@@ -1,0 +1,207 @@
+diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
+index 044a3a9..4ddc7a4 100644
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -63,6 +63,8 @@ struct tu_bo {
+    bool never_unmap : 1;
+    bool cached_non_coherent : 1;
+    bool lazy : 1;
++   /* TurnipZ: set for BOs named "tu650*" (mirror BOs). */
++   bool tu650 : 1;
+ 
+    bool dump;
+ 
+
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index 8aac073..38ea827 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -47,6 +47,73 @@ safe_ioctl(int fd, unsigned long request, void *arg)
+    return ret;
+ }
+ 
++/* TurnipZ KGSL submit tweaks:
++ *
++ * - Contexts whose submit failed irrecoverably are remembered in a
++ *   lost-context registry (bitset for ids < 4096 plus a small overflow
++ *   list, mirroring the shipped binary). Later submits on such a
++ *   context first try to replace it with a fresh draw context; if that
++ *   fails the device is marked lost.
++ * - Waits are submitted to KGSL directly as one syncpoint per wait
++ *   ("sync_directo") instead of merging them upfront. If the kernel
++ *   rejects a multi-syncpoint submit with EINVAL, the waits are merged
++ *   and the submit retried once, and merging is forced from then on.
++ */
++static mtx_t tz_kgsl_lost_mutex;
++static uint64_t tz_kgsl_lost_bits[64];
++static uint32_t tz_kgsl_lost_extra_count;
++static uint32_t tz_kgsl_lost_extra[64];
++static bool tz_kgsl_force_merge_syncpoints;
++
++static bool
++tz_kgsl_context_lost(uint32_t id)
++{
++   bool lost = false;
++   mtx_lock(&tz_kgsl_lost_mutex);
++   if (id < 4096) {
++      lost = (tz_kgsl_lost_bits[id >> 6] >> (id & 63)) & 1;
++   } else {
++      for (uint32_t i = 0; i < tz_kgsl_lost_extra_count; i++) {
++         if (tz_kgsl_lost_extra[i] == id) {
++            lost = true;
++            break;
++         }
++      }
++   }
++   mtx_unlock(&tz_kgsl_lost_mutex);
++   return lost;
++}
++
++static void
++tz_kgsl_context_mark_lost(uint32_t id)
++{
++   mtx_lock(&tz_kgsl_lost_mutex);
++   if (id < 4096) {
++      tz_kgsl_lost_bits[id >> 6] |= 1ull << (id & 63);
++   } else if (tz_kgsl_lost_extra_count < ARRAY_SIZE(tz_kgsl_lost_extra)) {
++      tz_kgsl_lost_extra[tz_kgsl_lost_extra_count++] = id;
++   }
++   mtx_unlock(&tz_kgsl_lost_mutex);
++}
++
++static bool
++tz_kgsl_try_replace_context(struct tu_queue *queue)
++{
++   struct kgsl_drawctxt_create req = {
++      .flags = KGSL_CONTEXT_SAVE_GMEM |
++               KGSL_CONTEXT_NO_GMEM_ALLOC |
++               KGSL_CONTEXT_PREAMBLE,
++   };
++
++   if (safe_ioctl(queue->device->physical_device->local_fd,
++                  IOCTL_KGSL_DRAWCTXT_CREATE, &req))
++      return false;
++
++   queue->msm_queue_id = req.drawctxt_id;
++   queue->fence = -1;
++   return true;
++}
++
+ static int
+ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+ {
+@@ -406,6 +473,11 @@ kgsl_bo_init(struct tu_device *dev,
+       .base = base,
+    };
+ 
++   /* TurnipZ: mirror BOs are named "tu650*"; tag them via the tu650
++    * bitfield (all others are explicitly cleared, matching the binary).
++    */
++   bo->tu650 = name && strncmp(name, "tu650", 5) == 0;
++
+    tu_dump_bo_init(dev, bo);
+ 
+    VkResult result = VK_SUCCESS;
+@@ -1556,6 +1628,15 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+    struct tu_kgsl_queue_submit *submit =
+       static_cast<struct tu_kgsl_queue_submit *>(_submit);
+ 
++   /* TurnipZ: if this queue's context was previously lost, try to
++    * replace it before submitting anything on it.
++    */
++   if (tz_kgsl_context_lost(queue->msm_queue_id) &&
++       !tz_kgsl_try_replace_context(queue)) {
++      return vk_device_set_lost(&queue->device->vk,
++                                "KGSL context lost and not replaceable");
++   }
++
+ #if HAVE_PERFETTO
+    uint64_t start_ts = tu_perfetto_begin_submit();
+ #endif
+@@ -1726,15 +1807,61 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+    }
+ 
+    if (submit->bind_cmds.size == 0) {
++      /* TurnipZ: submit the waits directly as separate syncpoints
++       * instead of the single merged syncpoint. If KGSL rejects a
++       * multi-syncpoint submit with EINVAL, fall back to the merged
++       * syncpoint for this submit and force merging from now on.
++       */
++      struct kgsl_cmd_syncpoint_timestamp direct_ts[wait_count ? wait_count : 1];
++      struct kgsl_cmd_syncpoint_fence direct_fn[wait_count ? wait_count : 1];
++      struct kgsl_command_syncpoint direct_syncs[wait_count ? wait_count : 1];
++      uint32_t direct_num = 0;
++
++      if (!tz_kgsl_force_merge_syncpoints) {
++         for (uint32_t i = 0; i < wait_count; i++) {
++            const struct kgsl_syncobj *ws =
++               &container_of(waits[i].sync, struct vk_kgsl_syncobj, vk)->syncobj;
++            switch (ws->state) {
++            case KGSL_SYNCOBJ_STATE_SIGNALED:
++               break;
++            case KGSL_SYNCOBJ_STATE_TS:
++               direct_ts[direct_num] = {
++                  .context_id = ws->queue->msm_queue_id,
++                  .timestamp = ws->timestamp,
++               };
++               direct_syncs[direct_num] = {
++                  .type = KGSL_CMD_SYNCPOINT_TYPE_TIMESTAMP,
++                  .priv = reinterpret_cast<uintptr_t>(&direct_ts[direct_num]),
++                  .size = sizeof(direct_ts[0]),
++               };
++               direct_num++;
++               break;
++            case KGSL_SYNCOBJ_STATE_FD:
++               direct_fn[direct_num] = { .fd = ws->fd };
++               direct_syncs[direct_num] = {
++                  .type = KGSL_CMD_SYNCPOINT_TYPE_FENCE,
++                  .priv = reinterpret_cast<uintptr_t>(&direct_fn[direct_num]),
++                  .size = sizeof(direct_fn[0]),
++               };
++               direct_num++;
++               break;
++            default:
++               UNREACHABLE("invalid syncobj state");
++            }
++         }
++      }
++
++      const bool use_direct = direct_num > 1;
++
+       struct kgsl_gpu_command req = {
+          .flags = KGSL_CMDBATCH_SUBMIT_IB_LIST,
+          .cmdlist = reinterpret_cast<uintptr_t>(submit->commands.data),
+          .cmdsize = sizeof(struct kgsl_command_object),
+          .numcmds = util_dynarray_num_elements(&submit->commands,
+                                                struct kgsl_command_object),
+-         .synclist = reinterpret_cast<uintptr_t>(&sync),
+-         .syncsize = sizeof(sync),
+-         .numsyncs = has_sync != 0 ? 1 : 0,
++         .synclist = reinterpret_cast<uintptr_t>(use_direct ? direct_syncs : &sync),
++         .syncsize = use_direct ? sizeof(direct_syncs[0]) : sizeof(sync),
++         .numsyncs = use_direct ? direct_num : (has_sync != 0 ? 1 : 0),
+          .context_id = queue->msm_queue_id,
+       };
+ 
+@@ -1748,10 +1875,21 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+       ret = safe_ioctl(queue->device->physical_device->local_fd,
+                        IOCTL_KGSL_GPU_COMMAND, &req);
+ 
++      if (ret && use_direct && errno == EINVAL) {
++         mesa_logw("TurnipZ: KGSL rejected %u syncpoints in one submit; merging them from now on (sync_directo)", direct_num);
++         tz_kgsl_force_merge_syncpoints = true;
++         req.synclist = reinterpret_cast<uintptr_t>(&sync);
++         req.syncsize = sizeof(sync);
++         req.numsyncs = has_sync != 0 ? 1 : 0;
++         ret = safe_ioctl(queue->device->physical_device->local_fd,
++                          IOCTL_KGSL_GPU_COMMAND, &req);
++      }
++
+       const int error = errno;
+       /* EPROTO - Device faulted since the last check. */
+       profiling_submitted = profiling_buffer && (ret == 0 || error == EPROTO);
+       if (ret) {
++         tz_kgsl_context_mark_lost(queue->msm_queue_id);
+          kgsl_syncobj_destroy(&wait_sync);
+          result = vk_device_set_lost(&queue->device->vk, "submit failed: %s\n", strerror(error));
+          goto fail_submit;

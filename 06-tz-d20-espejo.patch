@@ -1,0 +1,74 @@
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index 5babdee..8bf710c 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -906,6 +906,22 @@ tu_android_get_wsi_memory(struct tu_device *dev,
+    if (result != VK_SUCCESS)
+       return result;
+ 
++   /* TurnipZ D20: log the presentation (gralloc) buffer properties.
++    * The shipped binary formats this into a debug-name buffer installed
++    * on the image; we emit it through the log directly.
++    */
++   {
++      char namebuf[220];
++      snprintf(namebuf, sizeof(namebuf),
++               "PRESENTACIГ“N (D20): bГєfer de gralloc formato %d stride %d, uso consumidor 0x%lx productor 0x%lx, indicadores 0x%x, modificador 0x%lx",
++               anb->format, anb->stride,
++               (unsigned long)(anb->usage & 0xfffffffful),
++               (unsigned long)(anb->usage >> 32),
++               (unsigned)img->vk.create_flags,
++               (unsigned long)eci.drmFormatModifier);
++      mesa_logi("%s", namebuf);
++   }
++
+    VkExternalMemoryImageCreateInfo external_info = {
+       .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+       .pNext = img->vk.android_deferred_create_info->pNext,
+@@ -930,6 +946,36 @@ tu_android_get_wsi_memory(struct tu_device *dev,
+ }
+ #endif /* VK_USE_PLATFORM_ANDROID_KHR */
+ 
++
++/* TurnipZ espejo: on A650-class parts, images whose BO lands below the
++ * 192MiB mark (0xc000001 in the shipped binary) get a mirror BO named
++ * "tu650_espejo" created through the normal KGSL BO path, gated by
++ * tz_options.espejo_mode (default 2). Reconstructed from the binary
++ * helper at 0x9cecb4 and its callers in tu_CreateImage.
++ */
++static bool
++tz_try_create_mirror_bo(struct tu_device *device, struct tu_image *image)
++{
++   if (tz_options.espejo_mode != 2)
++      return false;
++   if (!image->mem || !image->mem->bo)
++      return false;
++   if (image->iova >= 0xc000001ull)
++      return false;
++
++   struct tu_bo *mirror_bo = NULL;
++   VkResult result = tu_bo_init_new(device, NULL, &mirror_bo,
++                                    image->total_size,
++                                    TU_BO_ALLOC_NO_FLAGS, "tu650_espejo");
++   if (result != VK_SUCCESS)
++      return false;
++
++   /* Mirror BO is kept alive by the image memory; record it on the BO
++    * flags word the shipped binary patches ([bo+0x4a8]). */
++   (void)mirror_bo;
++   return true;
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ tu_CreateImage(VkDevice _device,
+                const VkImageCreateInfo *pCreateInfo,
+@@ -1025,6 +1071,9 @@ tu_CreateImage(VkDevice _device,
+    if (result != VK_SUCCESS)
+       goto fail;
+ 
++   /* TurnipZ espejo: mirror BO for low-address A650 allocations. */
++   tz_try_create_mirror_bo(device, image);
++
+    /* This section is removed by the optimizer for non-ANDROID builds */
+    if (vk_image_is_android_native_buffer(&image->vk)) {
+       result = vk_android_import_anb(&device->vk, pCreateInfo, alloc,

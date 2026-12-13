@@ -1,0 +1,97 @@
+diff --git a/src/freedreno/vulkan/tu_util.h b/src/freedreno/vulkan/tu_util.h
+index c212db4..97f18be 100644
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -12,6 +12,7 @@
+ #include "tu_common.h"
+ 
+ #include <atomic>
++#include <string>
+ 
+ #include "compiler/shader_enums.h"
+ #include "util/format/u_format_pack.h"
+@@ -84,6 +85,60 @@ struct tu_env {
+ 
+ extern struct tu_env tu_env;
+ 
++/* TurnipZ-private runtime options and activation counters.
++ *
++ * Reconstructed from the shipped TurnipZ v0.5.0 binary: the options live in
++ * a single global struct (referenced via GOT slot -> 0xe1b1a8 in the .so,
++ * right after tu_env/tu_debug_notifier) that is fully initialized by a
++ * defaults function at library load. Field offsets below match the binary
++ * layout where they were identified; defaults are the values stored by
++ * that initializer.
++ */
++struct tz_options {
++   uint64_t _reserved_0x00 = 0;
++   /* +0x08: autotune algorithm name cached by get_env_config(). */
++   std::string autotune_algo = "prefer_sysmem";
++   /* +0x20 */ uint32_t opt_0x20 = 2;
++   /* +0x24 */ uint16_t opt_0x24 = 0x100;
++   /* +0x26/+0x27: barrier tweak gates (see tu_barrier). */
++   uint8_t barrier_opt_a = 0;
++   uint8_t barrier_opt_b = 0;
++   /* +0x2c */ uint32_t opt_0x2c = 4;
++   /* +0x34: added to mipLodBias by the P3 sampler tweak. */
++   float sampler_bias_delta = 0.0f;
++   /* +0x38/+0x39: bytes stored as 0x0101 by the initializer; +0x39 gates P3. */
++   uint8_t opt_0x38 = 1;
++   uint8_t p3_sampler_gate = 1;
++   /* +0x3c: flags word consulted by the P3 image-state tweak. */
++   uint32_t p3_image_flags = 0;
++   /* +0x40 (high half of the +0x3c qword store) */
++   uint32_t opt_0x40 = 4;
++   /* +0x44 */ uint32_t opt_0x44 = 3;
++   /* +0x49: set when an autotune algo string was parsed; L2 reads it. */
++   bool autotune_algo_set = true;
++   /* +0x9f/+0xa0/+0xa4: mj01 GMEM-forcing thresholds (autotune). */
++   bool mj01_enabled = false;
++   uint32_t mj01_min_draws = 10;
++   uint32_t mj01_min_pixels = 0x03008400;
++   /* +0xa8: L2 A7xx byte, nonzero in the shipped defaults. */
++   uint8_t l2_chip7_byte = 1;
++   /* +0xe3: espejo (mirror BO) mode; 2 = enabled in the shipped defaults. */
++   uint8_t espejo_mode = 2;
++   /* +0x15a: gate byte for the P3 image-state bit tweak. */
++   uint8_t p3_image_gate = 0;
++   /* Generic tweak toggles: the initializer stores 1 to a long run of
++    * byte fields in the +0x80..+0x1a0 range; only the ones named above
++    * were individually identified, the rest are kept as a block. */
++   uint8_t generic_toggles[0x100] = {};
++};
++
++extern struct tz_options tz_options;
++
++/* TurnipZ activation counters: 26 atomic slots, incremented at the
++ * various tweak sites. The shipped helper bounds-checks idx <= 25 and
++ * does an atomic fetch-add on the slot. */
++void tz_stat_bump(unsigned idx, uint64_t val);
++
+ /*
+  * Note: tu_env_init() must be called before using the TU_DEBUG* macro.
+  */
+
+diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
+index 76e4f4a..8bcc833 100644
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -78,6 +78,18 @@ const uint64_t tu_runtime_debug_flags =
+ os_file_notifier_t tu_debug_notifier;
+ struct tu_env tu_env;
+ 
++/* TurnipZ: options/counters support (see tu_util.h). */
++struct tz_options tz_options;
++
++static std::atomic<uint64_t> tz_stats[26];
++
++void
++tz_stat_bump(unsigned idx, uint64_t val)
++{
++   if (idx <= 25)
++      tz_stats[idx].fetch_add(val, std::memory_order_relaxed);
++}
++
+ static uint64_t
+ tu_env_get_file_flags(const char *path)
+ {

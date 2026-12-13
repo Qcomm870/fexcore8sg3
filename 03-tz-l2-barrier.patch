@@ -1,0 +1,94 @@
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 905ca4d..971f011 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1437,6 +1437,51 @@ use_hw_binning(struct tu_cmd_buffer *cmd)
+    return vsc->binning_possible && vsc->binning_useful;
+ }
+ 
++/* TurnipZ L2: decide at renderpass start (before tiling/autotune checks)
++ * whether to force sysmem rendering. Reconstructed from the shipped
++ * binary helper at 0x955fd0 in TurnipZ v0.5.0:
++ *  - cached once: autotune algo option parsed to "prefer_sysmem";
++ *  - bail out when the RP uses SINGLE_PRIM_MODE or MSRTSS;
++ *  - chip-dependent gate combined with cmd->usage_flags (binary offset
++ *    +0x48) parity, then require TU_DEBUG(GMEM) to be unset.
++ */
++static bool
++tz_l2_force_sysmem(struct tu_cmd_buffer *cmd,
++                   tu_autotune::rp_entry *rp_ctx)
++{
++   static std::once_flag once;
++   static bool prefer_sysmem = false;
++   std::call_once(once, []() {
++      prefer_sysmem = tz_options.autotune_algo_set &&
++                      tz_options.autotune_algo == "prefer_sysmem";
++   });
++
++   (void)rp_ctx;
++   if (!prefer_sysmem)
++      return false;
++
++   if (cmd->state.rp.sysmem_single_prim_mode || cmd->state.pass->has_msrtss)
++      return false;
++
++   const unsigned chip_gen =
++      cmd->device->physical_device->info->chip;
++   unsigned v;
++   if (chip_gen == 6)
++      v = 0;
++   else if (chip_gen == 7)
++      v = tz_options.l2_chip7_byte == 0;
++   else
++      v = 1;
++
++   if (cmd->usage_flags == 0)
++      v += 1;
++
++   if ((v & 1) == 0)
++      return false;
++
++   return !TU_DEBUG(GMEM);
++}
++
+ static bool
+ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+                      tu_autotune::rp_ctx_t *rp_ctx,
+@@ -1447,6 +1492,14 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+       return true;
+    }
+ 
++   /* TurnipZ L2: sysmem from the very start of the renderpass. */
++   if (tz_l2_force_sysmem(cmd, rp_ctx ? *rp_ctx : nullptr)) {
++      cmd->state.rp.force_render_mode_reason = "L2: sysmem desde el inicio";
++      if (cmd->device->physical_device->info->chip == 7)
++         tz_stat_bump(11, 1);
++      return true;
++   }
++
+    /* can't fit attachments into gmem */
+    if (!cmd->state.tiling->possible) {
+       cmd->state.rp.force_render_mode_reason = "Can't fit attachments into gmem";
+@@ -10715,6 +10768,22 @@ tu_barrier(struct tu_cmd_buffer *cmd,
+       }
+    }
+ 
++   /* TurnipZ barrier tweak (tz_options bytes +0x26/+0x27, both default
++    * to 0 in the shipped binary; reconstructed from the binary block at
++    * 0x97ec68): force by_region off for empty stage masks, or for masks
++    * containing TOP_OF_PIPE/BOTTOM_OF_PIPE/AS bits (mask 0x108001).
++    */
++   {
++      const VkPipelineStageFlags2 stages = srcStage | dstStage;
++      bool tz_zero_by_region = false;
++      if (stages == 0)
++         tz_zero_by_region = tz_options.barrier_opt_a != 0;
++      else if ((stages & 0x108001) && tz_options.barrier_opt_b)
++         tz_zero_by_region = true;
++      if (tz_zero_by_region)
++         by_region = false;
++   }
++
+    struct tu_cache_state *cache =
+       cmd->state.pass ? &cmd->state.renderpass_cache : &cmd->state.cache;
+ 

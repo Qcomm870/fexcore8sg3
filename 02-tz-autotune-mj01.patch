@@ -1,0 +1,32 @@
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index 830b130..1248f4e 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -299,6 +299,10 @@ tu_autotune::get_env_config()
+ 
+          if (TU_DEBUG(STARTUP))
+             mesa_logi("TU_AUTOTUNE_ALGO=%u (%s)", static_cast<uint8_t>(algo), algo_strv.data());
++
++          /* TurnipZ: cache the parsed algo for the L2 sysmem tweak. */
++          tz_options.autotune_algo = std::string(algo_strv);
++          tz_options.autotune_algo_set = true;
+       }
+ 
+       /* Parse the flags from the environment variable. */
+@@ -1834,6 +1838,16 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+    if (pass->has_msrtss)
+       return forced("Uses MSRTSS", render_mode::GMEM);
+ 
++   /* TurnipZ mj01: on A7xx, force GMEM for large render passes. */
++   if (cmd_buffer->device->physical_device->info->chip == 7 &&
++       tz_options.mj01_enabled &&
++       rp_state->drawcall_count >= tz_options.mj01_min_draws &&
++       static_cast<uint64_t>(framebuffer->width) *
++          framebuffer->height >= tz_options.mj01_min_pixels) {
++      tz_stat_bump(9, 1);
++      return forced("mj01: GMEM en los pases grandes", render_mode::GMEM);
++   }
++
+    /* SYSMEM is always a safe default mode when we can't fully engage the autotuner. From testing, we know that for an
+     * incorrect decision towards SYSMEM tends to be far less impactful than an incorrect decision towards GMEM, which
+     * can cause significant performance issues.

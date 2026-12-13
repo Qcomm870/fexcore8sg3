@@ -1,0 +1,89 @@
+diff --git a/src/freedreno/vulkan/tu_descriptor_set.cc b/src/freedreno/vulkan/tu_descriptor_set.cc
+index 83aceee..59e1562 100644
+--- a/src/freedreno/vulkan/tu_descriptor_set.cc
++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
+@@ -1252,6 +1252,72 @@ sampler_has_subsampled_bit(const struct tu_descriptor_update_template_sampler *s
+    return samplers && samplers[idx].flags & VK_SAMPLER_CREATE_SUBSAMPLED_BIT_EXT;
+ }
+ 
++/* TurnipZ P3 image dedup cache (binary helper at 0x9c2cf4): up to 160
++ * distinct images sampled with a P3-registered sampler are tracked;
++ * newly seen images are logged. When tz_options.p3_image_gate (byte
++ * +0x15a in the binary) is set, the sampler-state dword pair in the
++ * descriptor gets its per-dword LSB cleared and bit6 set.
++ */
++static void
++tz_p3_register_image_sampler(const VkDescriptorImageInfo *image_info,
++                             const struct tu_sampler *sampler,
++                             uint32_t *sampler_state)
++{
++   static uint64_t cache[161];
++   static uint32_t cache_count;
++   static mtx_t mutex;
++
++   VK_FROM_HANDLE(tu_image_view, iview, image_info->imageView);
++   const struct tu_image *image = iview->image;
++
++   uint64_t key = 0x8000000000000000ull;
++   key |= (uint64_t)(uint32_t)image->vk.format << 32;
++   key |= (uint64_t)(uint32_t)image->vk.extent.width << 16;
++   key |= (uint64_t)(uint32_t)image->vk.mip_levels;
++
++   int idx = -1;
++   mtx_lock(&mutex);
++   for (uint32_t i = 0; i < cache_count; i++) {
++      if (cache[i + 1] == key) {
++         idx = (int)i;
++         break;
++      }
++   }
++   if (idx < 0 && cache_count <= 159) {
++      idx = (int)cache_count++;
++      cache[idx + 1] = key;
++      mtx_unlock(&mutex);
++
++      char buf[256];
++      snprintf(buf, sizeof(buf),
++               "P3 IMAGEN del sampler #%d: %s %ux%u mips=%u (vista %u-%u) capas=%u, render target %s",
++               sampler->p3_index,
++               util_format_name(vk_format_to_pipe_format(image->vk.format)),
++               image->vk.extent.width, image->vk.extent.height,
++               image->vk.mip_levels,
++               iview->vk.base_mip_level,
++               iview->vk.base_mip_level + iview->vk.level_count - 1,
++               iview->vk.layer_count,
++               (image->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ? "sГ­" : "no");
++      mesa_logi("%s", buf);
++   } else {
++      mtx_unlock(&mutex);
++   }
++
++   if (idx < 0)
++      return;
++
++   /* P3 state tweak from the binary: per-dword (state | 0x40) & ~1,
++    * gated by tz_options.p3_image_gate and the sampler flags word. */
++   if (tz_options.p3_image_gate && sampler->p3_index >= 0) {
++      const uint32_t flags = tz_options.p3_image_flags;
++      if (flags == 0)
++         return;
++      for (unsigned i = 0; i < A6XX_TEX_SAMP_DWORDS; i++)
++         sampler_state[i] = (sampler_state[i] | 0x40u) & ~1u;
++   }
++}
++
+ static void
+ write_combined_image_sampler_descriptor(uint32_t *dst,
+                                         VkDescriptorType descriptor_type,
+@@ -1265,6 +1331,11 @@ write_combined_image_sampler_descriptor(uint32_t *dst,
+    if (write_sampler) {
+       VK_FROM_HANDLE(tu_sampler, sampler, image_info->sampler);
+       memcpy(dst + FDL6_TEX_CONST_DWORDS, sampler->descriptor, sizeof(sampler->descriptor));
++
++      /* TurnipZ P3: register/log the image+sampler combination. */
++      if (sampler->p3_index >= 0)
++         tz_p3_register_image_sampler(image_info, sampler,
++                                      dst + FDL6_TEX_CONST_DWORDS);
+       for (unsigned i = A6XX_TEX_SAMP_DWORDS; i < FDL6_TEX_CONST_DWORDS; i++)
+          dst[i + FDL6_TEX_CONST_DWORDS] = 0;
+    }

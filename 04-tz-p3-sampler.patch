@@ -1,0 +1,114 @@
+diff --git a/src/freedreno/vulkan/tu_sampler.h b/src/freedreno/vulkan/tu_sampler.h
+index c69e114..6cea8d0 100644
+--- a/src/freedreno/vulkan/tu_sampler.h
++++ b/src/freedreno/vulkan/tu_sampler.h
+@@ -18,6 +18,10 @@ struct tu_sampler {
+ 
+    bool custom_border_color;
+    uint32_t border_color_index;
++
++   /* TurnipZ P3: dedup-cache index for samplers whose effective LOD bias
++    * was changed, or -1 when untouched. */
++   int32_t p3_index;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(tu_sampler, vk.base, VkSampler,
+
+diff --git a/src/freedreno/vulkan/tu_sampler.cc b/src/freedreno/vulkan/tu_sampler.cc
+index 2743773..ed25866 100644
+--- a/src/freedreno/vulkan/tu_sampler.cc
++++ b/src/freedreno/vulkan/tu_sampler.cc
+@@ -12,6 +12,68 @@
+ #include "tu_device.h"
+ #include "tu_util.h"
+ 
++/* TurnipZ P3 sampler dedup cache (binary helper at 0xa17ee4).
++ * Up to 95 unique (create-info, min_lod, max_lod, effective bias) combos
++ * are registered; newly seen samplers are logged. The key quantizes
++ * min/max LOD to 1/16 steps and packs (min_lod + 16 * effective_bias)
++ * into the high bits, mirroring the shipped binary.
++ */
++static int
++tz_p3_sampler_index(const VkSamplerCreateInfo *info, float effective_bias,
++                    float min_lod, float max_lod)
++{
++   static uint64_t cache[96];
++   static uint32_t cache_count;
++   static mtx_t mutex;
++
++   const uint32_t qmin = (uint32_t)(min_lod * 16.0f);
++   const uint32_t qmax = (uint32_t)(max_lod * 16.0f);
++   const int32_t qb = (int32_t)(min_lod + effective_bias * 16.0f);
++
++   uint64_t key = 0x8000000000000000ull;
++   key |= (uint64_t)(info->magFilter & 1) << 1;
++   key |= (uint64_t)(info->minFilter & 1) << 2;
++   key |= (uint64_t)(info->mipmapMode & 1) << 3;
++   key |= (uint64_t)(info->addressModeU & 1) << 4;
++   key |= (uint64_t)(info->addressModeV & 1) << 7;
++   key |= (uint64_t)(info->addressModeW & 1) << 13;
++   key |= (uint64_t)(info->anisotropyEnable & 1) << 16;
++   key |= (uint64_t)(info->compareEnable & 1) << 20;
++   key |= (uint64_t)(uint32_t)qb << 45;
++   key |= (uint64_t)qmin << 33;
++   key |= (uint64_t)qmax << 21;
++
++   mtx_lock(&mutex);
++   for (uint32_t i = 0; i < cache_count; i++) {
++      if (cache[i + 1] == key) {
++         mtx_unlock(&mutex);
++         return (int)i;
++      }
++   }
++   if (cache_count > 95) {
++      mtx_unlock(&mutex);
++      return -1;
++   }
++   int idx = (int)cache_count++;
++   cache[idx + 1] = key;
++   mtx_unlock(&mutex);
++
++   char buf[320];
++   snprintf(buf, sizeof(buf),
++            "P3 SAMPLER #%u (sesgo cambiado): mag %s, min %s, mip %s, LOD %.2f-%.2f, sesgo del juego %.2f -> %.2f, comparaciГіn %s (op %d), wrap %d/%d/%d, borde %d, aniso %s %.0f",
++            idx,
++            info->magFilter == VK_FILTER_LINEAR ? "LINEAR" : "NEAREST",
++            info->minFilter == VK_FILTER_LINEAR ? "LINEAR" : "NEAREST",
++            info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR ? "LINEAR" : "NEAREST",
++            min_lod, max_lod, info->mipLodBias, effective_bias,
++            info->compareEnable ? "sГ­" : "no", (int)info->compareOp,
++            (int)info->addressModeU, (int)info->addressModeV, (int)info->addressModeW,
++            (int)info->borderColor,
++            info->anisotropyEnable ? "sГ­" : "no", info->maxAnisotropy);
++   mesa_logi("%s", buf);
++   return idx;
++}
++
+ template <chip CHIP>
+ VKAPI_ATTR VkResult VKAPI_CALL
+ tu_CreateSampler(VkDevice _device,
+@@ -108,6 +170,24 @@ tu_CreateSampler(VkDevice _device,
+       util_last_bit(MIN2(static_cast<uint32_t>(pCreateInfo->maxAnisotropy) >> 1, 8)) : 0;
+    bool miplinear = (pCreateInfo->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR);
+    float min_lod = CLAMP(pCreateInfo->minLod, 0.0f, 4095.0f / 256.0f);
++
++   /* TurnipZ P3: when anisotropy is at index 1 and no compare is used,
++    * shift the effective LOD bias by the configured delta and register
++    * the sampler in the dedup cache. The packed descriptor below still
++    * uses the original mipLodBias, matching the shipped binary (which
++    * reloads it for the TEX_SAMP pack).
++    */
++   sampler->p3_index = -1;
++   {
++      float effective_bias = pCreateInfo->mipLodBias;
++      if (aniso == 1 && !pCreateInfo->compareEnable && tz_options.p3_sampler_gate) {
++         float b = pCreateInfo->mipLodBias + tz_options.sampler_bias_delta;
++         effective_bias = CLAMP(b, -16.0f, 4095.0f / 256.0f);
++      }
++      if (effective_bias != pCreateInfo->mipLodBias)
++         sampler->p3_index = tz_p3_sampler_index(pCreateInfo, effective_bias,
++                                                  min_lod, max_lod);
++   }
+    float max_lod = CLAMP(pCreateInfo->maxLod, 0.0f, 4095.0f / 256.0f);
+ 
+    sampler->vk.ycbcr_conversion = ycbcr_conversion ?
