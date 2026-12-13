@@ -13,9 +13,9 @@ on:
   workflow_dispatch:
     inputs:
       fex_ref:
-        description: 'Тег, ветка или коммит FEX-Emu (например FEX-2611.1 или FEX-2612)'
+        description: 'Тег, ветка или коммит FEX-Emu (например FEX-2612 или main)'
         required: false
-        default: 'FEX-2611.1'
+        default: 'FEX-2612'
       unixlib_libc:
         description: 'Тип libc для unixlib (.so): bionic для Winlator-Ludashi/Bionic, glibc для Linux Proton'
         type: choice
@@ -37,8 +37,8 @@ on:
           - balanced
           - max_fps
         default: 'balanced'
-      patch_pause_isb:
-        description: 'Заменять Pause/Yield на isb() (быстрее spinlock, но выше жор CPU в простое)'
+      patch_pause_to_isb:
+        description: 'Заменять PAUSE/YIELD на isb() (НЕ рекомендуется для Cyberpunk/REDengine — грузит CPU на 100%)'
         type: boolean
         default: false
       enable_fex_logging:
@@ -72,9 +72,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2611.1' }}-${{ github.event.inputs.cpu_target || 'universal' }}-${{ github.run_id }}
+          key: ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'universal' }}-${{ github.run_id }}
           restore-keys: |
-            ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2611.1' }}-${{ github.event.inputs.cpu_target || 'universal' }}-
+            ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'universal' }}-
             ccache-fex-
 
       - name: Setup llvm-mingw (ARM64EC + AArch64 PE toolchain)
@@ -92,7 +92,7 @@ jobs:
       - name: Clone FEX-Emu
         run: |
           set -euo pipefail
-          REF="${{ github.event.inputs.fex_ref || 'FEX-2611.1' }}"
+          REF="${{ github.event.inputs.fex_ref || 'FEX-2612' }}"
           git clone --depth 1 --branch "$REF" --recurse-submodules --shallow-submodules \
             https://github.com/FEX-Emu/FEX.git source || {
               git clone --recurse-submodules https://github.com/FEX-Emu/FEX.git source
@@ -124,7 +124,6 @@ jobs:
             echo "CPU_TARGET=${CPU_TARGET}"
             echo "PERF_PROFILE=${PROFILE}"
             echo "LOG_ENABLED=${LOG_ENABLED}"
-            echo "PATCH_PAUSE_ISB=${{ github.event.inputs.patch_pause_isb || 'false' }}"
           } >> "$GITHUB_ENV"
 
           if grep -q 'set(GIT_DESCRIBE_STRING "FEX-${OVERRIDE_VERSION}")' source/CMakeLists.txt; then
@@ -197,6 +196,8 @@ jobs:
           PY
 
       - name: Patch FEXCore C++ + Diagnostics (Dispatcher / BranchOps / MemoryOps / HostFeatures)
+        env:
+          PATCH_PAUSE_TO_ISB: ${{ github.event.inputs.patch_pause_to_isb || 'false' }}
         run: |
           set -euo pipefail
           python3 - << 'PY'
@@ -232,10 +233,10 @@ jobs:
                   s2,
               )
               return s2
-          if os.environ.get("PATCH_PAUSE_ISB", "false") == "true":
+          if os.environ.get("PATCH_PAUSE_TO_ISB") == "true":
               patch_file("FEXCore/Source/Interface/Core/JIT/MiscOps.cpp", patch_jit_pause, "JIT Pause/Yield -> isb()")
           else:
-              print("[SKIP]  MiscOps.cpp: Pause/Yield kept stock (lower idle spinlock power)")
+              print("[SKIP]  MiscOps.cpp: keeping native Pause/Yield (prevents 100% CPU spin-loop overhead)")
 
           # 2. SharedCodeBufferManager.cpp: 16MB initial CodeBuffer -> 4MB (saves VmRSS across 50+ threads)
           def patch_scbm(s):
@@ -291,7 +292,7 @@ jobs:
           [ -f "$TOOLCHAIN" ] || TOOLCHAIN="$PWD/toolchain_mingw.cmake"
 
           if [ "${CPU_TARGET:-universal}" = "sd8sg3" ]; then
-            ARCH_FLAGS="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-x4"
+            ARCH_FLAGS="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto+flagm -mtune=cortex-x4"
           else
             ARCH_FLAGS="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720"
           fi
@@ -348,7 +349,7 @@ jobs:
           fi
 
           if [ "${CPU_TARGET:-universal}" = "sd8sg3" ]; then
-            UNIX_ARCH="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-x4"
+            UNIX_ARCH="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto+flagm -mtune=cortex-x4"
           else
             UNIX_ARCH="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720"
           fi
@@ -523,7 +524,7 @@ jobs:
             - **Версия FEX**: `${{ env.FEX_REF }}-r${{ github.run_number }}` (`${{ env.COMMIT_SHORT }}`)
             - **ISA / Флаги**: `armv8.2-a+lse+rcpc+fp16+dotprod+crypto`, `-mtune=cortex-a720`, `-fomit-frame-pointer`, `--gc-sections`
             - **ThinLTO**: включён для `FEXUnixLib.so`
-            - **Патчи FEXCore C++**: `MiscOps` (`Pause/Yield` → `isb()`), `INITIAL_CODE_SIZE` (`16MB` → `4MB`), `MAX_L1_ENTRIES` (`1M` → `256K`)
+            - **Патчи FEXCore C++**: `Pause/Yield` → `${{ github.event.inputs.patch_pause_to_isb == 'true' && 'isb()' || 'native' }}`, `INITIAL_CODE_SIZE` (`16MB` → `4MB`), `MAX_L1_ENTRIES` (`1M` → `256K`)
             - **Пресеты Winlator**: полностью открыты для изменения пользователем
             - **UnixLib**: `${{ env.LIBC }}` (`HAS_UNIXLIB=${{ env.HAS_UNIXLIB }}`)
           files: out/*.wcp
