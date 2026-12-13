@@ -304,10 +304,12 @@ jobs:
             local dir="build-${triple}"
             local c_flags="-O3 -DNDEBUG ${ARCH_FLAGS} ${OPT_EXTRA}"
             local cxx_flags="-O3 -DNDEBUG ${ARCH_FLAGS} ${OPT_EXTRA}"
+            local telemetry_flag="False"
 
             if [ "$LOG_ENABLED" = "true" ]; then
               c_flags="${c_flags} -g"
               cxx_flags="${cxx_flags} -g"
+              telemetry_flag="True"
             fi
 
             echo "[$triple] C_FLAGS:   $c_flags"
@@ -327,6 +329,7 @@ jobs:
               -DTUNE_CPU=none \
               -DENABLE_JEMALLOC_GLIBC_ALLOC=False \
               -DENABLE_LTO=False \
+              -DENABLE_OFFLINE_TELEMETRY="$telemetry_flag" \
               -DENABLE_ASSERTIONS=False \
               -DBUILD_TESTING=False \
               -DBUILD_TESTS=False \
