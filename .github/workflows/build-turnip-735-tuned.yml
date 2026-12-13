@@ -598,6 +598,281 @@ jobs:
                       f.write(ctxt)
                   print("[APPLIED] TU_A735_TRACE CS grow counter in tu_cs.cc.")
 
+
+          # --- G3. Port TurnipZ 01-tz (options framework), 02-tz (autotune mj01), 07-tz (KGSL sync_directo + lost ctx + tu650) ---
+          # 01-tz: tu_util.h & tu_util.cc
+          util_h = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_util.h"
+          with open(util_h, "r", encoding="utf-8") as f:
+              uh = f.read()
+          if "struct tz_options" not in uh:
+              uh = uh.replace("#include <atomic>\n", "#include <atomic>\n#include <string>\n", 1)
+              tz_struct = """
+          struct tz_options {
+             uint64_t _reserved_0x00 = 0;
+             std::string autotune_algo = "prefer_sysmem";
+             uint32_t opt_0x20 = 2;
+             uint16_t opt_0x24 = 0x100;
+             uint8_t barrier_opt_a = 0;
+             uint8_t barrier_opt_b = 0;
+             uint32_t opt_0x2c = 4;
+             float sampler_bias_delta = 0.0f;
+             uint8_t opt_0x38 = 1;
+             uint8_t p3_sampler_gate = 1;
+             uint32_t p3_image_flags = 0;
+             uint32_t opt_0x40 = 4;
+             uint32_t opt_0x44 = 3;
+             bool autotune_algo_set = true;
+             /* A735-tuned mj01 thresholds (512x512 = 262144 px, >= 10 draws; TU_TZ_MJ01=0 disables) */
+             bool mj01_enabled = true;
+             uint32_t mj01_min_draws = 10;
+             uint32_t mj01_min_pixels = 262144;
+             uint8_t l2_chip7_byte = 1;
+             uint8_t espejo_mode = 2;
+             uint8_t p3_image_gate = 0;
+             uint8_t generic_toggles[0x100] = {};
+          };
+          extern struct tz_options tz_options;
+          void tz_stat_bump(unsigned idx, uint64_t val);
+          """
+              tz_struct = "\n".join(line[10:] if line.startswith("          ") else line for line in tz_struct.splitlines()) + "\n"
+              assert "extern struct tu_env tu_env;" in uh, "tu_env anchor missing in tu_util.h"
+              uh = uh.replace("extern struct tu_env tu_env;", "extern struct tu_env tu_env;\n" + tz_struct, 1)
+              with open(util_h, "w", encoding="utf-8") as f:
+                  f.write(uh)
+              print("[APPLIED] 01-tz: added tz_options & tz_stat_bump to tu_util.h.")
+
+          util_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_util.cc"
+          with open(util_cc, "r", encoding="utf-8") as f:
+              ucc = f.read()
+          if "tz_stat_bump" not in ucc:
+              tz_impl = """
+          struct tz_options tz_options;
+          static std::atomic<uint64_t> tz_stats[26];
+          void tz_stat_bump(unsigned idx, uint64_t val) {
+             if (idx <= 25)
+                tz_stats[idx].fetch_add(val, std::memory_order_relaxed);
+          }
+          __attribute__((constructor)) static void tz_init_env_overrides(void) {
+             const char *m = getenv("TU_TZ_MJ01");
+             if (m && m[0] == '0') tz_options.mj01_enabled = false;
+          }
+          """
+              tz_impl = "\n".join(line[10:] if line.startswith("          ") else line for line in tz_impl.splitlines()) + "\n"
+              assert "struct tu_env tu_env;" in ucc, "tu_env anchor missing in tu_util.cc"
+              ucc = ucc.replace("struct tu_env tu_env;", "struct tu_env tu_env;\n" + tz_impl, 1)
+              with open(util_cc, "w", encoding="utf-8") as f:
+                  f.write(ucc)
+              print("[APPLIED] 01-tz: added tz_options & tz_stat_bump to tu_util.cc.")
+
+          # 02-tz: tu_autotune.cc (mj01 large-RP GMEM forcing for A7xx)
+          at_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_autotune.cc"
+          with open(at_cc, "r", encoding="utf-8") as f:
+              att = f.read()
+          if "mj01_enabled" not in att:
+              algo_anchor = 'mesa_logi("TU_AUTOTUNE_ALGO=%u (%s)", static_cast<uint8_t>(algo), algo_strv.data());'
+              assert algo_anchor in att, "TU_AUTOTUNE_ALGO log anchor missing in tu_autotune.cc"
+              att = att.replace(
+                  algo_anchor,
+                  algo_anchor + "\n         tz_options.autotune_algo = std::string(algo_strv);\n         tz_options.autotune_algo_set = true;",
+                  1,
+              )
+              msrtss_anchor = 'return forced("Uses MSRTSS", render_mode::GMEM);'
+              assert msrtss_anchor in att, "has_msrtss anchor missing in tu_autotune.cc"
+              mj01_code = (
+                  msrtss_anchor + "\n\n"
+                  "   /* TurnipZ mj01 (A735): force GMEM for large render passes */\n"
+                  "   if (cmd_buffer->device->physical_device->info->chip == 7 &&\n"
+                  "       tz_options.mj01_enabled &&\n"
+                  "       rp_state->drawcall_count >= tz_options.mj01_min_draws &&\n"
+                  "       static_cast<uint64_t>(framebuffer->width) *\n"
+                  "          framebuffer->height >= tz_options.mj01_min_pixels) {\n"
+                  "      tz_stat_bump(9, 1);\n"
+                  "      return forced(\"mj01: GMEM for large render passes\", render_mode::GMEM);\n"
+                  "   }"
+              )
+              att = att.replace(msrtss_anchor, mj01_code, 1)
+              with open(at_cc, "w", encoding="utf-8") as f:
+                  f.write(att)
+              print("[APPLIED] 02-tz: ported autotune mj01 (A735 512x512+, >=10 draws) in tu_autotune.cc.")
+
+          # 07-tz: tu_knl.h (tu650 bitfield) + tu_knl_kgsl.cc (lost ctx recovery + sync_directo)
+          knl_h = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl.h"
+          with open(knl_h, "r", encoding="utf-8") as f:
+              knh = f.read()
+          if "bool tu650 : 1;" not in knh:
+              assert "bool lazy : 1;" in knh, "bool lazy : 1; anchor missing in tu_knl.h"
+              knh = knh.replace("bool lazy : 1;", "bool lazy : 1;\n   bool tu650 : 1;", 1)
+              with open(knl_h, "w", encoding="utf-8") as f:
+                  f.write(knh)
+              print("[APPLIED] 07-tz: added tu650 bitfield to tu_bo in tu_knl.h.")
+
+          if os.path.isfile(kgsl_cc):
+              with open(kgsl_cc, "r", encoding="utf-8") as f:
+                  kt = f.read()
+              if "tz_kgsl_context_lost" not in kt:
+                  tz_kgsl_helpers = """
+          #include <mutex>
+          static std::mutex tz_kgsl_lost_mutex;
+          static uint64_t tz_kgsl_lost_bits[64];
+          static uint32_t tz_kgsl_lost_extra_count;
+          static uint32_t tz_kgsl_lost_extra[64];
+          static bool tz_kgsl_force_merge_syncpoints;
+
+          static bool tz_kgsl_context_lost(uint32_t id) {
+             std::lock_guard<std::mutex> lock(tz_kgsl_lost_mutex);
+             if (id < 4096)
+                return (tz_kgsl_lost_bits[id >> 6] >> (id & 63)) & 1;
+             for (uint32_t i = 0; i < tz_kgsl_lost_extra_count; i++) {
+                if (tz_kgsl_lost_extra[i] == id)
+                   return true;
+             }
+             return false;
+          }
+
+          static void tz_kgsl_context_mark_lost(uint32_t id) {
+             std::lock_guard<std::mutex> lock(tz_kgsl_lost_mutex);
+             if (id < 4096) {
+                tz_kgsl_lost_bits[id >> 6] |= 1ull << (id & 63);
+             } else if (tz_kgsl_lost_extra_count < ARRAY_SIZE(tz_kgsl_lost_extra)) {
+                tz_kgsl_lost_extra[tz_kgsl_lost_extra_count++] = id;
+             }
+          }
+
+          static bool tz_kgsl_try_replace_context(struct tu_queue *queue) {
+             struct kgsl_drawctxt_create req = {
+                .flags = KGSL_CONTEXT_SAVE_GMEM |
+                         KGSL_CONTEXT_NO_GMEM_ALLOC |
+                         KGSL_CONTEXT_PREAMBLE,
+             };
+             if (safe_ioctl(queue->device->physical_device->local_fd,
+                            IOCTL_KGSL_DRAWCTXT_CREATE, &req))
+                return false;
+             queue->msm_queue_id = req.drawctxt_id;
+             queue->fence = -1;
+             return true;
+          }
+          """
+                  tz_kgsl_helpers = "\n".join(line[10:] if line.startswith("          ") else line for line in tz_kgsl_helpers.splitlines()) + "\n"
+                  m_qs = re.search(r'(static int\s+kgsl_submitqueue_new\s*\()', kt)
+                  assert m_qs, "kgsl_submitqueue_new anchor missing in tu_knl_kgsl.cc"
+                  kt = kt[:m_qs.start()] + tz_kgsl_helpers + "\n" + kt[m_qs.start():]
+
+                  # Tag tu650 BOs in kgsl_bo_init (first tu_dump_bo_init occurrence is in kgsl_bo_init)
+                  assert "tu_dump_bo_init(dev, bo);" in kt, "tu_dump_bo_init anchor missing in tu_knl_kgsl.cc"
+                  kt = kt.replace(
+                      "tu_dump_bo_init(dev, bo);",
+                      'bo->tu650 = name && strncmp(name, "tu650", 5) == 0;\n   tu_dump_bo_init(dev, bo);',
+                      1,
+                  )
+
+                  # Hook lost-context check at start of kgsl_queue_submit
+                  m_sub = re.search(
+                      r'(kgsl_queue_submit\([\s\S]*?struct tu_kgsl_queue_submit \*submit =\s*static_cast<struct tu_kgsl_queue_submit \*>\(_submit\);)',
+                      kt,
+                  )
+                  assert m_sub, "submit cast anchor missing in tu_knl_kgsl.cc"
+                  kt = kt[:m_sub.end()] + """
+             if (tz_kgsl_context_lost(queue->msm_queue_id) &&
+                 !tz_kgsl_try_replace_context(queue)) {
+                return vk_device_set_lost(&queue->device->vk,
+                                          "KGSL context lost and not replaceable");
+             }""" + kt[m_sub.end():]
+
+                  # Hook sync_directo (fixed stack buffer MAX_DIRECT_SYNCS=16, no VLA)
+                  bind_anchor = "   if (submit->bind_cmds.size == 0) {"
+                  assert bind_anchor in kt, "bind_cmds.size == 0 anchor missing in tu_knl_kgsl.cc"
+                  direct_pre = bind_anchor + """
+                constexpr uint32_t MAX_DIRECT_SYNCS = 16;
+                struct kgsl_cmd_syncpoint_timestamp direct_ts[MAX_DIRECT_SYNCS];
+                struct kgsl_cmd_syncpoint_fence direct_fn[MAX_DIRECT_SYNCS];
+                struct kgsl_command_syncpoint direct_syncs[MAX_DIRECT_SYNCS];
+                uint32_t direct_num = 0;
+
+                if (!tz_kgsl_force_merge_syncpoints && wait_count > 1 && wait_count <= MAX_DIRECT_SYNCS) {
+                   for (uint32_t i = 0; i < wait_count; i++) {
+                      const struct kgsl_syncobj *ws =
+                         &container_of(waits[i].sync, struct vk_kgsl_syncobj, vk)->syncobj;
+                      switch (ws->state) {
+                      case KGSL_SYNCOBJ_STATE_SIGNALED:
+                         break;
+                      case KGSL_SYNCOBJ_STATE_TS:
+                         direct_ts[direct_num] = {
+                            .context_id = ws->queue->msm_queue_id,
+                            .timestamp = ws->timestamp,
+                         };
+                         direct_syncs[direct_num] = {
+                            .type = KGSL_CMD_SYNCPOINT_TYPE_TIMESTAMP,
+                            .priv = reinterpret_cast<uintptr_t>(&direct_ts[direct_num]),
+                            .size = sizeof(direct_ts[0]),
+                         };
+                         direct_num++;
+                         break;
+                      case KGSL_SYNCOBJ_STATE_FD:
+                         direct_fn[direct_num] = { .fd = ws->fd };
+                         direct_syncs[direct_num] = {
+                            .type = KGSL_CMD_SYNCPOINT_TYPE_FENCE,
+                            .priv = reinterpret_cast<uintptr_t>(&direct_fn[direct_num]),
+                            .size = sizeof(direct_fn[0]),
+                         };
+                         direct_num++;
+                         break;
+                      default:
+                         UNREACHABLE("invalid syncobj state");
+                      }
+                   }
+                }
+                const bool use_direct = direct_num > 1;
+          """
+                  direct_pre = "\n".join(line[4:] if line.startswith("          ") else line for line in direct_pre.splitlines())
+                  kt = kt.replace(bind_anchor, direct_pre, 1)
+
+                  sync_anchor = (
+                      "         .synclist = reinterpret_cast<uintptr_t>(&sync),\n"
+                      "         .syncsize = sizeof(sync),\n"
+                      "         .numsyncs = has_sync != 0 ? 1 : 0,"
+                  )
+                  assert sync_anchor in kt, "sync_anchor missing in tu_knl_kgsl.cc"
+                  kt = kt.replace(
+                      sync_anchor,
+                      "         .synclist = reinterpret_cast<uintptr_t>(use_direct ? direct_syncs : &sync),\n"
+                      "         .syncsize = use_direct ? sizeof(direct_syncs[0]) : sizeof(sync),\n"
+                      "         .numsyncs = use_direct ? direct_num : (has_sync != 0 ? 1 : 0),",
+                      1,
+                  )
+
+                  ioctl_anchor = (
+                      "      ret = safe_ioctl(queue->device->physical_device->local_fd,\n"
+                      "                       IOCTL_KGSL_GPU_COMMAND, &req);"
+                  )
+                  assert ioctl_anchor in kt, "IOCTL_KGSL_GPU_COMMAND anchor missing in tu_knl_kgsl.cc"
+                  kt = kt.replace(
+                      ioctl_anchor,
+                      ioctl_anchor + """
+
+                if (ret && use_direct && errno == EINVAL) {
+                   mesa_logw("TurnipZ: KGSL rejected %u syncpoints; falling back to merge (sync_directo)", direct_num);
+                   tz_kgsl_force_merge_syncpoints = true;
+                   req.synclist = reinterpret_cast<uintptr_t>(&sync);
+                   req.syncsize = sizeof(sync);
+                   req.numsyncs = has_sync != 0 ? 1 : 0;
+                   ret = safe_ioctl(queue->device->physical_device->local_fd,
+                                    IOCTL_KGSL_GPU_COMMAND, &req);
+                }""",
+                      1,
+                  )
+
+                  fail_anchor = "      if (ret) {\n         kgsl_syncobj_destroy(&wait_sync);"
+                  assert fail_anchor in kt, "fail_anchor missing in tu_knl_kgsl.cc"
+                  kt = kt.replace(
+                      fail_anchor,
+                      "      if (ret) {\n         tz_kgsl_context_mark_lost(queue->msm_queue_id);\n         kgsl_syncobj_destroy(&wait_sync);",
+                      1,
+                  )
+
+                  with open(kgsl_cc, "w", encoding="utf-8") as f:
+                      f.write(kt)
+                  print("[APPLIED] 07-tz: ported KGSL lost-ctx recovery, sync_directo, and tu650 tag in tu_knl_kgsl.cc.")
+
           # --- I. Diagnostics ---
           print("=== git diff --stat (active patches) ===")
           print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
