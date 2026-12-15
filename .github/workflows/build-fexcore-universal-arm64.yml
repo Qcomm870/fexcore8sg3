@@ -4,8 +4,9 @@ name: Build FEXCore Universal ARM64 (.wcp)
 # в формате .wcp для Winlator Bionic / Ludashi.
 #
 # Оптимизации на уровне кода и компиляции (пресеты Winlator FEX_* полностью открыты):
-# - Универсальный ISA -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720
-# - -fomit-frame-pointer -ffunction-sections -fdata-sections + -Wl,--gc-sections (без -fno-math-errno)
+# - Профиль universal: -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720
+# - Профиль sd8sg3 (SM8635, ARMv9.2-A): -march=armv8.4-a+fp16+dotprod+crypto (включает LSE2, LRCPC2, FlagM2) -mtune=cortex-x4
+# - -fomit-frame-pointer -ffunction-sections -fdata-sections + -Wl,--gc-sections
 # - ThinLTO (-flto=thin) для FEXUnixLib.so
 # - enable_fex_logging по умолчанию false (nolog — без лишнего расхода CPU/Вт)
 
@@ -24,21 +25,21 @@ on:
           - glibc
         default: 'bionic'
       cpu_target:
-        description: 'Целевой профиль ISA: universal (ARMv8.2+A720) или sd8sg3 (ARMv8.2+Cortex-X4 без SVE)'
+        description: 'Целевой профиль ISA: universal (ARMv8.2+A720) или sd8sg3 (ARMv8.4+LSE2/LRCPC2+Cortex-X4)'
         type: choice
         options:
           - universal
           - sd8sg3
-        default: 'universal'
+        default: 'sd8sg3'
       perf_profile:
-        description: 'Дефолтный профиль (легко переопределяется пресетом в Winlator)'
+        description: 'Дефолтный профиль (оба безопасны для стабильности; легко переопределяются в Winlator)'
         type: choice
         options:
           - balanced
           - max_fps
         default: 'balanced'
       patch_pause_to_isb:
-        description: 'Заменять PAUSE/YIELD на isb() (НЕ рекомендуется для Cyberpunk/REDengine — грузит CPU на 100%)'
+        description: 'Заменять PAUSE/YIELD на isb() (НЕ рекомендуется — грузит CPU на 100% и забивает шину DSU-120)'
         type: boolean
         default: false
       enable_fex_logging:
@@ -72,9 +73,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'universal' }}-${{ github.run_id }}
+          key: ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'sd8sg3' }}-${{ github.run_id }}
           restore-keys: |
-            ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'universal' }}-
+            ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'sd8sg3' }}-
             ccache-fex-
 
       - name: Setup llvm-mingw (ARM64EC + AArch64 PE toolchain)
@@ -104,7 +105,7 @@ jobs:
           COMMIT_SHORT=$(git -C source rev-parse --short HEAD)
           VER_CLEAN="${REF#FEX-}"
           LIBC="${{ github.event.inputs.unixlib_libc || 'bionic' }}"
-          CPU_TARGET="${{ github.event.inputs.cpu_target || 'universal' }}"
+          CPU_TARGET="${{ github.event.inputs.cpu_target || 'sd8sg3' }}"
           PROFILE="${{ github.event.inputs.perf_profile || 'balanced' }}"
           LOG_ENABLED="${{ github.event.inputs.enable_fex_logging || 'false' }}"
           if [ "$LOG_ENABLED" = "true" ]; then
@@ -156,29 +157,38 @@ jobs:
               else:
                   print(f"[SKIP]  {section}.{key} not found in this FEX version")
 
+          # Кэши JIT и размер блоков (адаптировано под L3 8MB на DSU-120)
           set_default("Emulation", "DisableL2Cache", "false")
           set_default("Emulation", "DynamicL1Cache", "true")
-          set_default("Emulation", "DynamicL1CacheIncreaseCountHeuristic", "100")
-          set_default("Emulation", "DynamicL1CacheDecreaseCountHeuristic", "15")
           set_default("CPU", "DiskCache", "false")
           set_default("CPU", "Multiblock", "true")
-          set_default("CPU", "MaxInst", "3500")
           set_default("CPU", "SmallTSCScale", "true")
           set_default("CPU", "HideHybrid", "true")
 
+          # Безопасное снижение оверхеда TSO без отключения TSOEnabled:
+          # - VectorTSOEnabled=false и MemcpySetTSOEnabled=false убирают dmb/stlr из векторных и memcpy/memset циклов
+          # - HalfBarrierTSOEnabled=true патчит невыровненные доступы в ldr/str + half-barrier вместо постоянных trap'ов
+          # - VolatileMetadata=true отключает TSO для верифицированных MSVC/PE участков кода
+          # - StrictInProcessSplitLocks=false избегает глобального spin-lock при split-lock
+          set_default("Hacks", "TSOEnabled", "true")
           set_default("Hacks", "VectorTSOEnabled", "false")
           set_default("Hacks", "MemcpySetTSOEnabled", "false")
           set_default("Hacks", "HalfBarrierTSOEnabled", "true")
+          set_default("Hacks", "StrictInProcessSplitLocks", "false")
           set_default("Hacks", "VolatileMetadata", "true")
           set_default("Hacks", "KernelUnalignedAtomicBackpatching", "true")
+          set_default("Hacks", "SMCChecks", "FEXCore::Config::CONFIG_SMC_MTRACK")
+          set_default("Hacks", "MonoHacks", "true")
           set_default("Hacks", "X87ReducedPrecision", "true")
 
           if profile == "max_fps":
-              set_default("Hacks", "TSOEnabled", "false")
-              set_default("Hacks", "SMCChecks", "FEXCore::Config::CONFIG_SMC_NONE")
+              set_default("Emulation", "DynamicL1CacheIncreaseCountHeuristic", "50")
+              set_default("Emulation", "DynamicL1CacheDecreaseCountHeuristic", "10")
+              set_default("CPU", "MaxInst", "5000")
           else:
-              set_default("Hacks", "TSOEnabled", "true")
-              set_default("Hacks", "SMCChecks", "FEXCore::Config::CONFIG_SMC_MTRACK")
+              set_default("Emulation", "DynamicL1CacheIncreaseCountHeuristic", "100")
+              set_default("Emulation", "DynamicL1CacheDecreaseCountHeuristic", "15")
+              set_default("CPU", "MaxInst", "3500")
 
           if log_enabled:
               set_default("Logging", "SilentLog", "false")
@@ -220,7 +230,7 @@ jobs:
                   print(f"[SKIP]  {rel}: pattern not matched ({desc})")
                   return False
 
-          # 1. JIT Pause/Yield -> isb() in MiscOps.cpp (validated in r8)
+          # 1. JIT Pause/Yield -> isb() in MiscOps.cpp (по умолчанию выключено)
           def patch_jit_pause(s):
               s2 = re.sub(
                   r'(DEF_OP\((?:Pause|Yield)\)[\s\S]{0,600}?)\byield\(\);',
@@ -236,7 +246,7 @@ jobs:
           if os.environ.get("PATCH_PAUSE_TO_ISB") == "true":
               patch_file("FEXCore/Source/Interface/Core/JIT/MiscOps.cpp", patch_jit_pause, "JIT Pause/Yield -> isb()")
           else:
-              print("[SKIP]  MiscOps.cpp: keeping native Pause/Yield (prevents 100% CPU spin-loop overhead)")
+              print("[SKIP]  MiscOps.cpp: keeping native Pause/Yield (prevents 100% CPU spin-loop & DSU-120 bus saturation)")
 
           # 2. SharedCodeBufferManager.cpp: 16MB initial CodeBuffer -> 4MB (saves VmRSS across 50+ threads)
           def patch_scbm(s):
@@ -247,7 +257,7 @@ jobs:
               )
           patch_file("FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp", patch_scbm, "INITIAL_CODE_SIZE 16MB -> 4MB")
 
-          # 3. LookupCache.h: MAX_L1_ENTRIES 1M -> 256K (4x smaller per-thread L1 table)
+          # 3. LookupCache.h: MAX_L1_ENTRIES 1M -> 256K (4x smaller per-thread L1 table; fits better in 8MB L3)
           def patch_l1(s):
               return re.sub(
                   r'(MAX_L1_ENTRIES\s*=\s*)1\s*\*\s*1024\s*\*\s*1024\b',
@@ -256,16 +266,18 @@ jobs:
               )
           patch_file("FEXCore/Source/Interface/Core/LookupCache.h", patch_l1, "MAX_L1_ENTRIES 1M -> 256K")
 
-          # 4. Diagnostics for r11 CPU/Watt/Stutter targets
+          # 4. Diagnostics for CPU/TSO/HostFeatures targets
           diag_targets = [
               ("FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp",
                r'(ExitFunction|LoopTop|mrs\(|FPCR|Lookup|wfe|yield|isb)'),
               ("FEXCore/Source/Interface/Core/JIT/BranchOps.cpp",
                r'(DEF_OP\(|ExitFunction|Syscall|mrs\(|dmb\(|yield|isb|CallRet)'),
               ("FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp",
-               r'(HalfBarrier|dmb\(|ldar|stlr|ldapr|SupportsTSO|TSO)'),
+               r'(HalfBarrier|dmb\(|ldar|stlr|ldapr|ldapur|stlur|SupportsTSOImm9|SupportsRCPC)'),
               ("Source/Common/HostFeatures.cpp",
-               r'(HostFeatures|AFP|RCPC|FlagM|FRINT|off|disable)'),
+               r'(SupportsTSOImm9|SupportsRCPC|SupportsLSE2|LRCPC|AFP|FlagM|FRINT)'),
+              ("Source/Windows/Common/HostFeatures.cpp",
+               r'(SupportsTSOImm9|SupportsRCPC|SupportsLSE2|LRCPC|IsProcessorFeaturePresent)'),
               ("Source/Windows/UnixLib/FEXUnixLib.cpp",
                r'(yield|futex|wait|spin|sleep|sched)'),
           ]
@@ -284,15 +296,15 @@ jobs:
                   print(h)
           PY
 
-      - name: Build FEXCore PE DLLs (ARM64EC + WOW64, Universal ARMv8.2+LSE+RCPC)
+      - name: Build FEXCore PE DLLs (ARM64EC + WOW64)
         run: |
           set -euo pipefail
           cd source
           TOOLCHAIN="$PWD/Data/CMake/toolchain_mingw.cmake"
           [ -f "$TOOLCHAIN" ] || TOOLCHAIN="$PWD/toolchain_mingw.cmake"
 
-          if [ "${CPU_TARGET:-universal}" = "sd8sg3" ]; then
-            ARCH_FLAGS="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto+flagm -mtune=cortex-x4"
+          if [ "${CPU_TARGET:-sd8sg3}" = "sd8sg3" ]; then
+            ARCH_FLAGS="-march=armv8.4-a+fp16+dotprod+crypto -mtune=cortex-x4"
           else
             ARCH_FLAGS="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720"
           fi
@@ -351,8 +363,8 @@ jobs:
             exit 0
           fi
 
-          if [ "${CPU_TARGET:-universal}" = "sd8sg3" ]; then
-            UNIX_ARCH="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto+flagm -mtune=cortex-x4"
+          if [ "${CPU_TARGET:-sd8sg3}" = "sd8sg3" ]; then
+            UNIX_ARCH="-march=armv8.4-a+fp16+dotprod+crypto -mtune=cortex-x4"
           else
             UNIX_ARCH="-march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720"
           fi
@@ -413,7 +425,7 @@ jobs:
             NDK_STRIP="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
             echo "UNIX_STRIP=$NDK_STRIP" >> "$GITHUB_ENV"
           else
-            OPT_FLAGS_GCC="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720 -fomit-frame-pointer -ffunction-sections -fdata-sections"
+            OPT_FLAGS_GCC="-O3 ${UNIX_ARCH} -fomit-frame-pointer -ffunction-sections -fdata-sections"
             if ! aarch64-linux-gnu-g++ $OPT_FLAGS_GCC -x c++ -c /dev/null -o /dev/null 2>/dev/null; then
               OPT_FLAGS_GCC="-O3 -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -fomit-frame-pointer -ffunction-sections -fdata-sections"
             fi
@@ -463,7 +475,7 @@ jobs:
             jq -n \
               --arg vn "${PKG_NAME}" \
               --argjson vc "${GITHUB_RUN_NUMBER}" \
-              --arg desc "FEXCore ${VER_CLEAN}-r${GITHUB_RUN_NUMBER} (${COMMIT_SHORT}) + unixlib (${LIBC}), Universal ARM64" \
+              --arg desc "FEXCore ${VER_CLEAN}-r${GITHUB_RUN_NUMBER} (${COMMIT_SHORT}) + unixlib (${LIBC}), ${CPU_TARGET}" \
               '{
                 type: "FEXCore",
                 versionName: $vn,
@@ -481,7 +493,7 @@ jobs:
             jq -n \
               --arg vn "${PKG_NAME}" \
               --argjson vc "${GITHUB_RUN_NUMBER}" \
-              --arg desc "FEXCore ${VER_CLEAN}-r${GITHUB_RUN_NUMBER} (${COMMIT_SHORT}), Universal ARM64 (DLL-only)" \
+              --arg desc "FEXCore ${VER_CLEAN}-r${GITHUB_RUN_NUMBER} (${COMMIT_SHORT}), ${CPU_TARGET} (DLL-only)" \
               '{
                 type: "FEXCore",
                 versionName: $vn,
@@ -525,10 +537,10 @@ jobs:
           body: |
             ### FEXCore Universal ARM64
             - **Версия FEX**: `${{ env.FEX_REF }}-r${{ github.run_number }}` (`${{ env.COMMIT_SHORT }}`)
-            - **ISA / Флаги**: `armv8.2-a+lse+rcpc+fp16+dotprod+crypto`, `-mtune=cortex-a720`, `-fomit-frame-pointer`, `--gc-sections`
+            - **CPU Target**: `${{ env.CPU_TARGET }}` | **Профиль**: `${{ env.PERF_PROFILE }}`
+            - **TSO (безопасный режим)**: `TSOEnabled=true`, `HalfBarrierTSOEnabled=true`, `VolatileMetadata=true`, `VectorTSOEnabled=false`, `MemcpySetTSOEnabled=false`, `SMCChecks=mtrack`
             - **ThinLTO**: включён для `FEXUnixLib.so`
             - **Патчи FEXCore C++**: `Pause/Yield` → `${{ github.event.inputs.patch_pause_to_isb == 'true' && 'isb()' || 'native' }}`, `INITIAL_CODE_SIZE` (`16MB` → `4MB`), `MAX_L1_ENTRIES` (`1M` → `256K`)
-            - **Пресеты Winlator**: полностью открыты для изменения пользователем
             - **UnixLib**: `${{ env.LIBC }}` (`HAS_UNIXLIB=${{ env.HAS_UNIXLIB }}`)
           files: out/*.wcp
         env:
