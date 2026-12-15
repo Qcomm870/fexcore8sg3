@@ -125,18 +125,12 @@ jobs:
                           "   return allow;\n"
                           "}\n\n"
                       )
-                      if "a735_allow_ccu_cntl(void)" not in cmd_txt:
-                          m_ins = re.search(r'\b(?:tu6_init_static_regs|tu7_init_static_regs|tu_emit_static_regs)\b', cmd_txt)
-                          ins_pos = cmd_txt.rfind("\n", 0, m_ins.start()) + 1 if m_ins else 0
-                          # Walk back past template<...> if present
-                          line_prev_end = cmd_txt.rfind("\n", 0, max(0, ins_pos - 1))
-                          if line_prev_end >= 0:
-                              prev_line = cmd_txt[line_prev_end + 1:ins_pos]
-                              if prev_line.lstrip().startswith("template"):
-                                  ins_pos = line_prev_end + 1
-                          cmd_txt = cmd_txt[:ins_pos] + helper + cmd_txt[ins_pos:]
                       if "<stdlib.h>" not in cmd_txt and "<cstdlib>" not in cmd_txt:
                           cmd_txt = "#include <stdlib.h>\n" + cmd_txt
+                      if "a735_allow_ccu_cntl(void)" not in cmd_txt:
+                          incs = list(re.finditer(r'^[ \t]*#include\s+[<"][^>"]+[>"][^\n]*\n', cmd_txt, re.MULTILINE))
+                          ins_pos = incs[-1].end() if incs else 0
+                          cmd_txt = cmd_txt[:ins_pos] + "\n" + helper + cmd_txt[ins_pos:]
                       with open(cmd_cc, "w", encoding="utf-8") as f:
                           f.write(cmd_txt)
                       print("[APPLIED] Runtime-gated RB_CCU_CNTL via TU_A735_ALLOW_CCU_CNTL (default=0) in tu_cmd_buffer.cc.")
@@ -147,10 +141,9 @@ jobs:
           else:
               print("[WARN] Static regs function not found in tu_cmd_buffer.cc; skipping Section A without failing.")
 
-          # Verify CCU flush/invalidate events for GMEM/Sysmem transitions remain intact
-          for ev in ("PC_CCU_FLUSH_COLOR_TS", "PC_CCU_INVALIDATE_COLOR", "PC_CCU_FLUSH_DEPTH_TS", "PC_CCU_INVALIDATE_DEPTH"):
-              if ev not in cmd_txt:
-                  print(f"[WARN] Expected CCU cache event {ev} not found in tu_cmd_buffer.cc.")
+          # Verify CCU cache control / flush path for GMEM/Sysmem transitions remains intact
+          if "RB_CCU_CACHE_CNTL" not in cmd_txt:
+              print("[WARN] Expected RB_CCU_CACHE_CNTL not found in tu_cmd_buffer.cc.")
 
           # --- B. 256KB minimum grow BO size in tu_cs_init (reduces BO alloc ioctls) ---
           cs_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cs.cc"
