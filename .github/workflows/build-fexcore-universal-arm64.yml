@@ -8,7 +8,7 @@ name: Build FEXCore Universal ARM64 (.wcp)
 # - Профиль sd8sg3 (SM8635, ARMv9.2-A): -march=armv8.4-a+fp16+dotprod+crypto (включает LSE2, LRCPC2, FlagM2) -mtune=cortex-x4
 # - -fomit-frame-pointer -ffunction-sections -fdata-sections + -Wl,--gc-sections для PE DLL (ThinLTO по умолчанию выключен из-за багов llvm-mingw/FEX)
 # - ThinLTO (-flto=thin) для FEXUnixLib.so (Bionic)
-# - Опциональный патч allow_x4_lrcpc2: убирает PartNum_X4 из IgnoreLRCPC2 для бенчмарка SupportsTSOImm9 (ldapurb/stlurb) на 8s Gen 3
+# - allow_x4_lrcpc2 (по умолчанию true): убирает PartNum_X4 из IgnoreLRCPC2 для SupportsTSOImm9 (ldapurb/stlurb) на 8s Gen 3
 # - enable_fex_logging по умолчанию false (nolog — без лишнего расхода CPU/Вт)
 
 on:
@@ -44,9 +44,9 @@ on:
         type: boolean
         default: false
       allow_x4_lrcpc2:
-        description: 'Убрать PartNum_X4 из IgnoreLRCPC2 для теста SupportsTSOImm9 (ldapurb/stlurb) на Snapdragon 8s Gen 3'
+        description: 'Убрать PartNum_X4 из IgnoreLRCPC2 для SupportsTSOImm9 (ldapurb/stlurb) на Snapdragon 8s Gen 3'
         type: boolean
-        default: false
+        default: true
       patch_pause_to_isb:
         description: 'Заменять PAUSE/YIELD на isb() (НЕ рекомендуется — грузит CPU на 100% и забивает шину DSU-120)'
         type: boolean
@@ -118,7 +118,7 @@ jobs:
           CPU_TARGET="${{ github.event.inputs.cpu_target || 'sd8sg3' }}"
           PROFILE="${{ github.event.inputs.perf_profile || 'balanced' }}"
           DLL_LTO="${{ github.event.inputs.enable_dll_lto || 'false' }}"
-          ALLOW_X4_LRCPC2="${{ github.event.inputs.allow_x4_lrcpc2 || 'false' }}"
+          ALLOW_X4_LRCPC2="${{ github.event.inputs.allow_x4_lrcpc2 || 'true' }}"
           LOG_ENABLED="${{ github.event.inputs.enable_fex_logging || 'false' }}"
           if [ "$LOG_ENABLED" = "true" ]; then
             LOG_TAG="log"
@@ -179,7 +179,7 @@ jobs:
           set_default("Emulation", "DisableL2Cache", "false")
           set_default("Emulation", "DynamicL1Cache", "true")
           set_default("Emulation", "DynamicL1CacheIncreaseCountHeuristic", "100")
-          set_default("Emulation", "DynamicL1CacheDecreaseCountHeuristic", "15")
+          set_default("Emulation", "DynamicL1CacheDecreaseCountHeuristic", "50")
           set_default("CPU", "DiskCache", "false")
           set_default("CPU", "Multiblock", "true")
           set_default("CPU", "MaxInst", "3500")
@@ -200,7 +200,7 @@ jobs:
 
           if profile == "max_fps":
               set_default("Emulation", "DynamicL1CacheIncreaseCountHeuristic", "100")
-              set_default("Emulation", "DynamicL1CacheDecreaseCountHeuristic", "15")
+              set_default("Emulation", "DynamicL1CacheDecreaseCountHeuristic", "50")
               set_default("CPU", "MaxInst", "3500")
 
           if log_enabled:
@@ -221,7 +221,7 @@ jobs:
       - name: Patch FEXCore C++ + Diagnostics (Dispatcher / BranchOps / MemoryOps / HostFeatures / CPUFeatures)
         env:
           PATCH_PAUSE_TO_ISB: ${{ github.event.inputs.patch_pause_to_isb || 'false' }}
-          ALLOW_X4_LRCPC2: ${{ github.event.inputs.allow_x4_lrcpc2 || 'false' }}
+          ALLOW_X4_LRCPC2: ${{ github.event.inputs.allow_x4_lrcpc2 || 'true' }}
         run: |
           set -euo pipefail
           python3 - << 'PY'
@@ -271,14 +271,8 @@ jobs:
               )
           patch_file("FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp", patch_scbm, "INITIAL_CODE_SIZE 16MB -> 4MB")
 
-          # 3. LookupCache.h: MAX_L1_ENTRIES 1M -> 256K (4x smaller per-thread L1 table; fits better in 8MB L3)
-          def patch_l1(s):
-              return re.sub(
-                  r'(MAX_L1_ENTRIES\s*=\s*)1\s*\*\s*1024\s*\*\s*1024\b',
-                  r'\g<1>256 * 1024',
-                  s,
-              )
-          patch_file("FEXCore/Source/Interface/Core/LookupCache.h", patch_l1, "MAX_L1_ENTRIES 1M -> 256K")
+          # 3. LookupCache.h: keep native MAX_L1_ENTRIES (1M) for large games (e.g. Cyberpunk 2077)
+          print("[SKIP]  FEXCore/Source/Interface/Core/LookupCache.h: keeping native MAX_L1_ENTRIES (1M)")
 
           # 4. Optional: remove PartNum_X4 from IgnoreLRCPC2 in HostFeatures.cpp (allows SupportsTSOImm9 / ldapurb / stlurb on 8s Gen 3)
           def patch_x4_lrcpc2(s):
@@ -614,7 +608,7 @@ jobs:
             - **LTO (PE DLL)**: `arm64ec=${{ env.LTO_RESULT_arm64ec }}`, `aarch64=${{ env.LTO_RESULT_aarch64 }}`
             - **TSO (безопасный режим)**: `TSOEnabled=true`, `HalfBarrierTSOEnabled=true`, `VolatileMetadata=true`, `VectorTSOEnabled=false`, `MemcpySetTSOEnabled=false`, `SMCChecks=mtrack`
             - **ThinLTO (UnixLib)**: включён для `FEXUnixLib.so` (`${{ env.LIBC }}`)
-            - **Патчи FEXCore C++**: `Pause/Yield` → `${{ github.event.inputs.patch_pause_to_isb == 'true' && 'isb()' || 'native' }}`, `allow_x4_lrcpc2` → `${{ env.ALLOW_X4_LRCPC2 }}`, `INITIAL_CODE_SIZE` (`16MB` → `4MB`), `MAX_L1_ENTRIES` (`1M` → `256K`)
+            - **Патчи FEXCore C++**: `Pause/Yield` → `${{ github.event.inputs.patch_pause_to_isb == 'true' && 'isb()' || 'native' }}`, `allow_x4_lrcpc2` → `${{ env.ALLOW_X4_LRCPC2 }}`, `INITIAL_CODE_SIZE` (`16MB` → `4MB`), `MAX_L1_ENTRIES` (`1M`, native)
             - **UnixLib**: `${{ env.LIBC }}` (`HAS_UNIXLIB=${{ env.HAS_UNIXLIB }}`)
           files: out/*.wcp
         env:
