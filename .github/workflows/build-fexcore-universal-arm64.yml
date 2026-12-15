@@ -7,7 +7,7 @@ name: Build FEXCore Universal ARM64 (.wcp)
 # - Профиль universal: -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720
 # - Профиль sd8sg3 (SM8635, ARMv9.2-A): -march=armv8.4-a+fp16+dotprod+crypto (включает LSE2, LRCPC2, FlagM2) -mtune=cortex-x4
 # - -fomit-frame-pointer -ffunction-sections -fdata-sections + -Wl,--gc-sections
-# - ThinLTO (-flto=thin) для FEXUnixLib.so
+# - ThinLTO (-DENABLE_LTO=True с авто-fallback для ARM64EC при сбое lld-link) для PE DLL и -flto=thin для FEXUnixLib.so
 # - enable_fex_logging по умолчанию false (nolog — без лишнего расхода CPU/Вт)
 
 on:
@@ -38,6 +38,10 @@ on:
           - balanced
           - max_fps
         default: 'balanced'
+      enable_dll_lto:
+        description: 'Включить ThinLTO для PE DLL (arm64ec + aarch64) с авто-fallback при ошибке линковки'
+        type: boolean
+        default: true
       patch_pause_to_isb:
         description: 'Заменять PAUSE/YIELD на isb() (НЕ рекомендуется — грузит CPU на 100% и забивает шину DSU-120)'
         type: boolean
@@ -73,8 +77,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'sd8sg3' }}-${{ github.run_id }}
+          key: ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'sd8sg3' }}-lto-${{ github.event.inputs.enable_dll_lto || 'true' }}-${{ github.run_id }}
           restore-keys: |
+            ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'sd8sg3' }}-lto-${{ github.event.inputs.enable_dll_lto || 'true' }}-
             ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'sd8sg3' }}-
             ccache-fex-
 
@@ -107,6 +112,7 @@ jobs:
           LIBC="${{ github.event.inputs.unixlib_libc || 'bionic' }}"
           CPU_TARGET="${{ github.event.inputs.cpu_target || 'sd8sg3' }}"
           PROFILE="${{ github.event.inputs.perf_profile || 'balanced' }}"
+          DLL_LTO="${{ github.event.inputs.enable_dll_lto || 'true' }}"
           LOG_ENABLED="${{ github.event.inputs.enable_fex_logging || 'false' }}"
           if [ "$LOG_ENABLED" = "true" ]; then
             LOG_TAG="log"
@@ -124,6 +130,7 @@ jobs:
             echo "LIBC=${LIBC}"
             echo "CPU_TARGET=${CPU_TARGET}"
             echo "PERF_PROFILE=${PROFILE}"
+            echo "DLL_LTO=${DLL_LTO}"
             echo "LOG_ENABLED=${LOG_ENABLED}"
           } >> "$GITHUB_ENV"
 
@@ -160,16 +167,15 @@ jobs:
           # Кэши JIT и размер блоков (адаптировано под L3 8MB на DSU-120)
           set_default("Emulation", "DisableL2Cache", "false")
           set_default("Emulation", "DynamicL1Cache", "true")
+          set_default("Emulation", "DynamicL1CacheIncreaseCountHeuristic", "100")
+          set_default("Emulation", "DynamicL1CacheDecreaseCountHeuristic", "15")
           set_default("CPU", "DiskCache", "false")
           set_default("CPU", "Multiblock", "true")
+          set_default("CPU", "MaxInst", "3500")
           set_default("CPU", "SmallTSCScale", "true")
           set_default("CPU", "HideHybrid", "true")
 
           # Безопасное снижение оверхеда TSO без отключения TSOEnabled:
-          # - VectorTSOEnabled=false и MemcpySetTSOEnabled=false убирают dmb/stlr из векторных и memcpy/memset циклов
-          # - HalfBarrierTSOEnabled=true патчит невыровненные доступы в ldr/str + half-barrier вместо постоянных trap'ов
-          # - VolatileMetadata=true отключает TSO для верифицированных MSVC/PE участков кода
-          # - StrictInProcessSplitLocks=false избегает глобального spin-lock при split-lock
           set_default("Hacks", "TSOEnabled", "true")
           set_default("Hacks", "VectorTSOEnabled", "false")
           set_default("Hacks", "MemcpySetTSOEnabled", "false")
@@ -182,10 +188,6 @@ jobs:
           set_default("Hacks", "X87ReducedPrecision", "true")
 
           if profile == "max_fps":
-              set_default("Emulation", "DynamicL1CacheIncreaseCountHeuristic", "50")
-              set_default("Emulation", "DynamicL1CacheDecreaseCountHeuristic", "10")
-              set_default("CPU", "MaxInst", "5000")
-          else:
               set_default("Emulation", "DynamicL1CacheIncreaseCountHeuristic", "100")
               set_default("Emulation", "DynamicL1CacheDecreaseCountHeuristic", "15")
               set_default("CPU", "MaxInst", "3500")
@@ -314,40 +316,73 @@ jobs:
             local triple="$1"
             local stage="$2"
             local dir="build-${triple}"
-            local c_flags="-O3 -DNDEBUG ${ARCH_FLAGS} ${OPT_EXTRA}"
-            local cxx_flags="-O3 -DNDEBUG ${ARCH_FLAGS} ${OPT_EXTRA}"
             local telemetry_flag="False"
+            local want_lto="False"
+            local lto_result="False"
 
+            if [ "${DLL_LTO:-true}" = "true" ]; then
+              want_lto="True"
+            fi
             if [ "$LOG_ENABLED" = "true" ]; then
-              c_flags="${c_flags} -g"
-              cxx_flags="${cxx_flags} -g"
               telemetry_flag="True"
             fi
 
-            echo "[$triple] C_FLAGS:   $c_flags"
-            echo "[$triple] CXX_FLAGS: $cxx_flags"
+            run_cmake_ninja() {
+              local use_lto="$1"
+              local c_flags="-O3 -DNDEBUG ${ARCH_FLAGS} ${OPT_EXTRA}"
+              local cxx_flags="-O3 -DNDEBUG ${ARCH_FLAGS} ${OPT_EXTRA}"
+              local ld_flags="-Wl,--gc-sections"
 
-            rm -rf "$dir" && mkdir -p "$dir"
-            cmake -S . -B "$dir" -G Ninja -Wno-dev \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_C_FLAGS_RELEASE="$c_flags" \
-              -DCMAKE_CXX_FLAGS_RELEASE="$cxx_flags" \
-              -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--gc-sections" \
-              -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
-              -DMINGW_TRIPLE="${triple}-w64-mingw32" \
-              -DCMAKE_INSTALL_PREFIX=/usr \
-              -DCMAKE_INSTALL_LIBDIR=/usr/lib/wine/aarch64-windows \
-              -DTUNE_ARCH=generic \
-              -DTUNE_CPU=none \
-              -DENABLE_JEMALLOC_GLIBC_ALLOC=False \
-              -DENABLE_LTO=False \
-              -DENABLE_OFFLINE_TELEMETRY="$telemetry_flag" \
-              -DENABLE_ASSERTIONS=False \
-              -DBUILD_TESTING=False \
-              -DBUILD_TESTS=False \
-              ${FEX_OVERRIDE:+"$FEX_OVERRIDE"}
-            ninja -C "$dir" -j "$(nproc)"
-            DESTDIR="$stage" ninja -C "$dir" install
+              if [ "$use_lto" = "True" ]; then
+                c_flags="${c_flags} -flto=thin"
+                cxx_flags="${cxx_flags} -flto=thin"
+                ld_flags="${ld_flags} -flto=thin"
+              fi
+              if [ "$LOG_ENABLED" = "true" ]; then
+                c_flags="${c_flags} -g"
+                cxx_flags="${cxx_flags} -g"
+              fi
+
+              echo "[$triple] LTO=$use_lto | C_FLAGS:   $c_flags"
+              echo "[$triple] LTO=$use_lto | CXX_FLAGS: $cxx_flags"
+
+              rm -rf "$dir" && mkdir -p "$dir"
+              cmake -S . -B "$dir" -G Ninja -Wno-dev \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_C_FLAGS_RELEASE="$c_flags" \
+                -DCMAKE_CXX_FLAGS_RELEASE="$cxx_flags" \
+                -DCMAKE_SHARED_LINKER_FLAGS="$ld_flags" \
+                -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+                -DMINGW_TRIPLE="${triple}-w64-mingw32" \
+                -DCMAKE_INSTALL_PREFIX=/usr \
+                -DCMAKE_INSTALL_LIBDIR=/usr/lib/wine/aarch64-windows \
+                -DTUNE_ARCH=generic \
+                -DTUNE_CPU=none \
+                -DENABLE_JEMALLOC_GLIBC_ALLOC=False \
+                -DENABLE_LTO="$use_lto" \
+                -DENABLE_OFFLINE_TELEMETRY="$telemetry_flag" \
+                -DENABLE_ASSERTIONS=False \
+                -DBUILD_TESTING=False \
+                -DBUILD_TESTS=False \
+                ${FEX_OVERRIDE:+"$FEX_OVERRIDE"} &&
+              ninja -C "$dir" -j "$(nproc)" &&
+              DESTDIR="$stage" ninja -C "$dir" install
+            }
+
+            if [ "$want_lto" = "True" ]; then
+              if run_cmake_ninja "True"; then
+                lto_result="ThinLTO"
+              else
+                echo "::warning::[$triple] ThinLTO build/link failed under llvm-mingw; retrying with ENABLE_LTO=False"
+                run_cmake_ninja "False"
+                lto_result="Fallback(Off)"
+              fi
+            else
+              run_cmake_ninja "False"
+              lto_result="Off"
+            fi
+
+            echo "LTO_RESULT_${triple}=${lto_result}" >> "$GITHUB_ENV"
           }
 
           build_dll "arm64ec" "$GITHUB_WORKSPACE/stage-ec"
@@ -538,8 +573,9 @@ jobs:
             ### FEXCore Universal ARM64
             - **Версия FEX**: `${{ env.FEX_REF }}-r${{ github.run_number }}` (`${{ env.COMMIT_SHORT }}`)
             - **CPU Target**: `${{ env.CPU_TARGET }}` | **Профиль**: `${{ env.PERF_PROFILE }}`
+            - **LTO (PE DLL)**: `arm64ec=${{ env.LTO_RESULT_arm64ec }}`, `aarch64=${{ env.LTO_RESULT_aarch64 }}`
             - **TSO (безопасный режим)**: `TSOEnabled=true`, `HalfBarrierTSOEnabled=true`, `VolatileMetadata=true`, `VectorTSOEnabled=false`, `MemcpySetTSOEnabled=false`, `SMCChecks=mtrack`
-            - **ThinLTO**: включён для `FEXUnixLib.so`
+            - **ThinLTO (UnixLib)**: включён для `FEXUnixLib.so` (`bionic`)
             - **Патчи FEXCore C++**: `Pause/Yield` → `${{ github.event.inputs.patch_pause_to_isb == 'true' && 'isb()' || 'native' }}`, `INITIAL_CODE_SIZE` (`16MB` → `4MB`), `MAX_L1_ENTRIES` (`1M` → `256K`)
             - **UnixLib**: `${{ env.LIBC }}` (`HAS_UNIXLIB=${{ env.HAS_UNIXLIB }}`)
           files: out/*.wcp
