@@ -6,8 +6,8 @@ name: Build FEXCore Universal ARM64 (.wcp)
 # Оптимизации на уровне кода и компиляции (пресеты Winlator FEX_* полностью открыты):
 # - Профиль universal: -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720
 # - Профиль sd8sg3 (SM8635, ARMv9.2-A): -march=armv8.4-a+fp16+dotprod+crypto (включает LSE2, LRCPC2, FlagM2) -mtune=cortex-x4
-# - -fomit-frame-pointer -ffunction-sections -fdata-sections + -Wl,--gc-sections
-# - ThinLTO (-DENABLE_LTO=True с авто-fallback для ARM64EC при сбое lld-link) для PE DLL и -flto=thin для FEXUnixLib.so
+# - -fomit-frame-pointer -ffunction-sections -fdata-sections + -Wl,--gc-sections (без LTO)
+# - ThinLTO (-DENABLE_LTO=True без конфликта с --gc-sections и авто-fallback) для PE DLL + -flto=thin для FEXUnixLib.so
 # - enable_fex_logging по умолчанию false (nolog — без лишнего расхода CPU/Вт)
 
 on:
@@ -207,7 +207,7 @@ jobs:
           print("Config.json.in updated successfully.")
           PY
 
-      - name: Patch FEXCore C++ + Diagnostics (Dispatcher / BranchOps / MemoryOps / HostFeatures)
+      - name: Patch FEXCore C++ + Diagnostics (Dispatcher / BranchOps / MemoryOps / HostFeatures / CPUFeatures)
         env:
           PATCH_PAUSE_TO_ISB: ${{ github.event.inputs.patch_pause_to_isb || 'false' }}
         run: |
@@ -268,7 +268,7 @@ jobs:
               )
           patch_file("FEXCore/Source/Interface/Core/LookupCache.h", patch_l1, "MAX_L1_ENTRIES 1M -> 256K")
 
-          # 4. Diagnostics for CPU/TSO/HostFeatures targets
+          # 4. Diagnostics for CPU/TSO/HostFeatures/CPUFeatures
           diag_targets = [
               ("FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp",
                r'(ExitFunction|LoopTop|mrs\(|FPCR|Lookup|wfe|yield|isb)'),
@@ -277,9 +277,9 @@ jobs:
               ("FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp",
                r'(HalfBarrier|dmb\(|ldar|stlr|ldapr|ldapur|stlur|SupportsTSOImm9|SupportsRCPC)'),
               ("Source/Common/HostFeatures.cpp",
-               r'(SupportsTSOImm9|SupportsRCPC|SupportsLSE2|LRCPC|AFP|FlagM|FRINT)'),
-              ("Source/Windows/Common/HostFeatures.cpp",
-               r'(SupportsTSOImm9|SupportsRCPC|SupportsLSE2|LRCPC|IsProcessorFeaturePresent)'),
+               r'(SupportsTSOImm9|SupportsRCPC|SupportsLSE2|LRCPC|AFP|FlagM|FRINT|IgnoreLRCPC2)'),
+              ("Source/Windows/Common/CPUFeatures.cpp",
+               r'(SupportsTSOImm9|SupportsRCPC|SupportsLSE2|LRCPC|LSE2|IsProcessorFeaturePresent|PF_ARM)'),
               ("Source/Windows/UnixLib/FEXUnixLib.cpp",
                r'(yield|futex|wait|spin|sleep|sched)'),
           ]
@@ -296,6 +296,21 @@ jobs:
               print(f"[DIAG]  {rel}: {len(hits)} hits")
               for h in hits[:30]:
                   print(h)
+
+          # Dump exact IgnoreLRCPC2 block (HostFeatures.cpp) and full Windows CPUFeatures.cpp
+          hf = root / "Source/Common/HostFeatures.cpp"
+          if hf.exists():
+              hf_lines = hf.read_text(encoding="utf-8", errors="ignore").splitlines()
+              print("[DIAG-DUMP] Source/Common/HostFeatures.cpp (IgnoreLRCPC2 L500..L545):")
+              for idx in range(500, min(546, len(hf_lines) + 1)):
+                  print(f"  L{idx}: {hf_lines[idx - 1]}")
+
+          cf = root / "Source/Windows/Common/CPUFeatures.cpp"
+          if cf.exists():
+              cf_lines = cf.read_text(encoding="utf-8", errors="ignore").splitlines()
+              print(f"[DIAG-DUMP] Source/Windows/Common/CPUFeatures.cpp ({len(cf_lines)} lines):")
+              for idx, line in enumerate(cf_lines[:150], 1):
+                  print(f"  L{idx}: {line}")
           PY
 
       - name: Build FEXCore PE DLLs (ARM64EC + WOW64)
@@ -331,12 +346,12 @@ jobs:
               local use_lto="$1"
               local c_flags="-O3 -DNDEBUG ${ARCH_FLAGS} ${OPT_EXTRA}"
               local cxx_flags="-O3 -DNDEBUG ${ARCH_FLAGS} ${OPT_EXTRA}"
-              local ld_flags="-Wl,--gc-sections"
+              local ld_flags=""
 
-              if [ "$use_lto" = "True" ]; then
-                c_flags="${c_flags} -flto=thin"
-                cxx_flags="${cxx_flags} -flto=thin"
-                ld_flags="${ld_flags} -flto=thin"
+              # Без дублирования -flto=thin (его добавляет -DENABLE_LTO=True)
+              # и без -Wl,--gc-sections при LTO, чтобы lld-link не терял BTCpuSimulateImpl / runtime-символы.
+              if [ "$use_lto" != "True" ]; then
+                ld_flags="-Wl,--gc-sections"
               fi
               if [ "$LOG_ENABLED" = "true" ]; then
                 c_flags="${c_flags} -g"
@@ -345,6 +360,7 @@ jobs:
 
               echo "[$triple] LTO=$use_lto | C_FLAGS:   $c_flags"
               echo "[$triple] LTO=$use_lto | CXX_FLAGS: $cxx_flags"
+              echo "[$triple] LTO=$use_lto | LD_FLAGS:  $ld_flags"
 
               rm -rf "$dir" && mkdir -p "$dir"
               cmake -S . -B "$dir" -G Ninja -Wno-dev \
@@ -575,7 +591,7 @@ jobs:
             - **CPU Target**: `${{ env.CPU_TARGET }}` | **Профиль**: `${{ env.PERF_PROFILE }}`
             - **LTO (PE DLL)**: `arm64ec=${{ env.LTO_RESULT_arm64ec }}`, `aarch64=${{ env.LTO_RESULT_aarch64 }}`
             - **TSO (безопасный режим)**: `TSOEnabled=true`, `HalfBarrierTSOEnabled=true`, `VolatileMetadata=true`, `VectorTSOEnabled=false`, `MemcpySetTSOEnabled=false`, `SMCChecks=mtrack`
-            - **ThinLTO (UnixLib)**: включён для `FEXUnixLib.so` (`bionic`)
+            - **ThinLTO (UnixLib)**: включён для `FEXUnixLib.so` (`${{ env.LIBC }}`)
             - **Патчи FEXCore C++**: `Pause/Yield` → `${{ github.event.inputs.patch_pause_to_isb == 'true' && 'isb()' || 'native' }}`, `INITIAL_CODE_SIZE` (`16MB` → `4MB`), `MAX_L1_ENTRIES` (`1M` → `256K`)
             - **UnixLib**: `${{ env.LIBC }}` (`HAS_UNIXLIB=${{ env.HAS_UNIXLIB }}`)
           files: out/*.wcp
