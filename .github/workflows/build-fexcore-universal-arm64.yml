@@ -6,8 +6,9 @@ name: Build FEXCore Universal ARM64 (.wcp)
 # Оптимизации на уровне кода и компиляции (пресеты Winlator FEX_* полностью открыты):
 # - Профиль universal: -march=armv8.2-a+lse+rcpc+fp16+dotprod+crypto -mtune=cortex-a720
 # - Профиль sd8sg3 (SM8635, ARMv9.2-A): -march=armv8.4-a+fp16+dotprod+crypto (включает LSE2, LRCPC2, FlagM2) -mtune=cortex-x4
-# - -fomit-frame-pointer -ffunction-sections -fdata-sections + -Wl,--gc-sections (без LTO)
-# - ThinLTO (-DENABLE_LTO=True без конфликта с --gc-sections и авто-fallback) для PE DLL + -flto=thin для FEXUnixLib.so
+# - -fomit-frame-pointer -ffunction-sections -fdata-sections + -Wl,--gc-sections для PE DLL (ThinLTO по умолчанию выключен из-за багов llvm-mingw/FEX)
+# - ThinLTO (-flto=thin) для FEXUnixLib.so (Bionic)
+# - Опциональный патч allow_x4_lrcpc2: убирает PartNum_X4 из IgnoreLRCPC2 для бенчмарка SupportsTSOImm9 (ldapurb/stlurb) на 8s Gen 3
 # - enable_fex_logging по умолчанию false (nolog — без лишнего расхода CPU/Вт)
 
 on:
@@ -39,9 +40,13 @@ on:
           - max_fps
         default: 'balanced'
       enable_dll_lto:
-        description: 'Включить ThinLTO для PE DLL (arm64ec + aarch64) с авто-fallback при ошибке линковки'
+        description: 'Включить ThinLTO для PE DLL (experimental — в llvm-mingw 20251104 падает и откатывается на Off)'
         type: boolean
-        default: true
+        default: false
+      allow_x4_lrcpc2:
+        description: 'Убрать PartNum_X4 из IgnoreLRCPC2 для теста SupportsTSOImm9 (ldapurb/stlurb) на Snapdragon 8s Gen 3'
+        type: boolean
+        default: false
       patch_pause_to_isb:
         description: 'Заменять PAUSE/YIELD на isb() (НЕ рекомендуется — грузит CPU на 100% и забивает шину DSU-120)'
         type: boolean
@@ -77,9 +82,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'sd8sg3' }}-lto-${{ github.event.inputs.enable_dll_lto || 'true' }}-${{ github.run_id }}
+          key: ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'sd8sg3' }}-lto-${{ github.event.inputs.enable_dll_lto || 'false' }}-${{ github.run_id }}
           restore-keys: |
-            ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'sd8sg3' }}-lto-${{ github.event.inputs.enable_dll_lto || 'true' }}-
+            ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'sd8sg3' }}-lto-${{ github.event.inputs.enable_dll_lto || 'false' }}-
             ccache-fex-${{ github.event.inputs.fex_ref || 'FEX-2612' }}-${{ github.event.inputs.cpu_target || 'sd8sg3' }}-
             ccache-fex-
 
@@ -112,14 +117,19 @@ jobs:
           LIBC="${{ github.event.inputs.unixlib_libc || 'bionic' }}"
           CPU_TARGET="${{ github.event.inputs.cpu_target || 'sd8sg3' }}"
           PROFILE="${{ github.event.inputs.perf_profile || 'balanced' }}"
-          DLL_LTO="${{ github.event.inputs.enable_dll_lto || 'true' }}"
+          DLL_LTO="${{ github.event.inputs.enable_dll_lto || 'false' }}"
+          ALLOW_X4_LRCPC2="${{ github.event.inputs.allow_x4_lrcpc2 || 'false' }}"
           LOG_ENABLED="${{ github.event.inputs.enable_fex_logging || 'false' }}"
           if [ "$LOG_ENABLED" = "true" ]; then
             LOG_TAG="log"
           else
             LOG_TAG="nolog"
           fi
-          PKG_NAME="FEXCore-${VER_CLEAN}-${CPU_TARGET}-r${GITHUB_RUN_NUMBER}-${PROFILE}-${LOG_TAG}-unix-${LIBC}"
+          X4_TAG=""
+          if [ "$ALLOW_X4_LRCPC2" = "true" ]; then
+            X4_TAG="-x4lrcpc2"
+          fi
+          PKG_NAME="FEXCore-${VER_CLEAN}-${CPU_TARGET}${X4_TAG}-r${GITHUB_RUN_NUMBER}-${PROFILE}-${LOG_TAG}-unix-${LIBC}"
 
           {
             echo "FEX_REF=${REF}"
@@ -131,6 +141,7 @@ jobs:
             echo "CPU_TARGET=${CPU_TARGET}"
             echo "PERF_PROFILE=${PROFILE}"
             echo "DLL_LTO=${DLL_LTO}"
+            echo "ALLOW_X4_LRCPC2=${ALLOW_X4_LRCPC2}"
             echo "LOG_ENABLED=${LOG_ENABLED}"
           } >> "$GITHUB_ENV"
 
@@ -210,6 +221,7 @@ jobs:
       - name: Patch FEXCore C++ + Diagnostics (Dispatcher / BranchOps / MemoryOps / HostFeatures / CPUFeatures)
         env:
           PATCH_PAUSE_TO_ISB: ${{ github.event.inputs.patch_pause_to_isb || 'false' }}
+          ALLOW_X4_LRCPC2: ${{ github.event.inputs.allow_x4_lrcpc2 || 'false' }}
         run: |
           set -euo pipefail
           python3 - << 'PY'
@@ -268,7 +280,19 @@ jobs:
               )
           patch_file("FEXCore/Source/Interface/Core/LookupCache.h", patch_l1, "MAX_L1_ENTRIES 1M -> 256K")
 
-          # 4. Diagnostics for CPU/TSO/HostFeatures/CPUFeatures
+          # 4. Optional: remove PartNum_X4 from IgnoreLRCPC2 in HostFeatures.cpp (allows SupportsTSOImm9 / ldapurb / stlurb on 8s Gen 3)
+          def patch_x4_lrcpc2(s):
+              return re.sub(
+                  r'\(\s*Core_MIDR_PartNum\s*==\s*PartNum_X4\s*\)\s*\|\|\s*',
+                  '',
+                  s,
+              )
+          if os.environ.get("ALLOW_X4_LRCPC2") == "true":
+              patch_file("Source/Common/HostFeatures.cpp", patch_x4_lrcpc2, "remove PartNum_X4 from IgnoreLRCPC2 (enable SupportsTSOImm9)")
+          else:
+              print("[SKIP]  Source/Common/HostFeatures.cpp: keeping PartNum_X4 in IgnoreLRCPC2 (default)")
+
+          # 5. Diagnostics for CPU/TSO/HostFeatures/CPUFeatures
           diag_targets = [
               ("FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp",
                r'(ExitFunction|LoopTop|mrs\(|FPCR|Lookup|wfe|yield|isb)'),
@@ -335,7 +359,7 @@ jobs:
             local want_lto="False"
             local lto_result="False"
 
-            if [ "${DLL_LTO:-true}" = "true" ]; then
+            if [ "${DLL_LTO:-false}" = "true" ]; then
               want_lto="True"
             fi
             if [ "$LOG_ENABLED" = "true" ]; then
@@ -348,8 +372,6 @@ jobs:
               local cxx_flags="-O3 -DNDEBUG ${ARCH_FLAGS} ${OPT_EXTRA}"
               local ld_flags=""
 
-              # Без дублирования -flto=thin (его добавляет -DENABLE_LTO=True)
-              # и без -Wl,--gc-sections при LTO, чтобы lld-link не терял BTCpuSimulateImpl / runtime-символы.
               if [ "$use_lto" != "True" ]; then
                 ld_flags="-Wl,--gc-sections"
               fi
@@ -592,7 +614,7 @@ jobs:
             - **LTO (PE DLL)**: `arm64ec=${{ env.LTO_RESULT_arm64ec }}`, `aarch64=${{ env.LTO_RESULT_aarch64 }}`
             - **TSO (безопасный режим)**: `TSOEnabled=true`, `HalfBarrierTSOEnabled=true`, `VolatileMetadata=true`, `VectorTSOEnabled=false`, `MemcpySetTSOEnabled=false`, `SMCChecks=mtrack`
             - **ThinLTO (UnixLib)**: включён для `FEXUnixLib.so` (`${{ env.LIBC }}`)
-            - **Патчи FEXCore C++**: `Pause/Yield` → `${{ github.event.inputs.patch_pause_to_isb == 'true' && 'isb()' || 'native' }}`, `INITIAL_CODE_SIZE` (`16MB` → `4MB`), `MAX_L1_ENTRIES` (`1M` → `256K`)
+            - **Патчи FEXCore C++**: `Pause/Yield` → `${{ github.event.inputs.patch_pause_to_isb == 'true' && 'isb()' || 'native' }}`, `allow_x4_lrcpc2` → `${{ env.ALLOW_X4_LRCPC2 }}`, `INITIAL_CODE_SIZE` (`16MB` → `4MB`), `MAX_L1_ENTRIES` (`1M` → `256K`)
             - **UnixLib**: `${{ env.LIBC }}` (`HAS_UNIXLIB=${{ env.HAS_UNIXLIB }}`)
           files: out/*.wcp
         env:
