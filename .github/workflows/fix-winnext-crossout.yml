@@ -1,0 +1,96 @@
+name: Build Crossout Compatibility Bundle for WinNext
+
+on:
+  workflow_dispatch:
+    inputs:
+      proton_url:
+        description: "Прямая ссылка на архив Proton/Wine ARM64EC (из зеркала GitLab/релизов)"
+        required: false
+        default: ""
+      turnip_tag:
+        description: "Версия Mesa Turnip (для Adreno 735)"
+        required: false
+        default: "latest"
+      use_fex_arm64ec:
+        description: "Использовать FEX ARM64EC вместо Box64 (как в DroidDeck)"
+        type: boolean
+        default: true
+
+jobs:
+  build-crossout-bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout WinNext
+        uses: actions/checkout@v4
+
+      - name: Prepare bundle structure
+        run: |
+          mkdir -p dist/crossout-fix/env
+          mkdir -p dist/crossout-fix/components
+
+      - name: Generate WinNext Crossout launch profile (matching DroidDeck screenshot)
+        run: |
+          cat << 'EOF' > dist/crossout-fix/env/crossout.env
+          # Эквивалент DD_FSYNC_FIRST=0, DD_SYNC=0, DD_SYNC_FALLBACK=1
+          WINEFSYNC=0
+          WINEESYNC=0
+          PROTON_NO_FSYNC=1
+          PROTON_NO_ESYNC=1
+          PROTON_NO_NTSYNC=1
+
+          # Параметры .NET из профиля DroidDeck
+          DOTNET_EnableWriteXorExecute=0
+          DOTNET_GCRegionRange=800000000
+
+          # Флаг пропуска античита (работает только если в Proton/лаунчере WinNext есть патч)
+          DROIDDECK_ANTICHEAT_OFFLINE=1
+
+          # Фикс фокуса/ввода клавиатуры в Wine при запуске после лаунчера
+          PROTON_ENABLE_HIDRAW=0
+          WINEDLLOVERRIDES="dinput8=n,b"
+
+          # FEX (из скриншота: FEX_DISABLEL2CACHE = Выкл.)
+          FEX_DISABLEL2CACHE=0
+          EOF
+
+      - name: Generate X11 keyboard & window focus fix script
+        run: |
+          cat << 'EOF' > dist/crossout-fix/env/fix_keyboard_focus.sh
+          #!/usr/bin/env sh
+          # Вызывается перед стартом Crossout.exe в контейнере WinNext.
+          # 1. Отключает перехват окна оконным менеджером (частая причина потери клавиатуры после лаунчера).
+          if command -v wine >/dev/null 2>&1; then
+            wine reg add "HKCU\\Software\\Wine\\X11 Driver" /v Managed /t REG_SZ /d N /f || true
+            wine reg add "HKCU\\Software\\Wine\\X11 Driver" /v Decorated /t REG_SZ /d N /f || true
+            wine reg add "HKCU\\Software\\Wine\\X11 Driver" /v GrabPointer /t REG_SZ /d Y /f || true
+          fi
+          EOF
+          chmod +x dist/crossout-fix/env/fix_keyboard_focus.sh
+
+      - name: Download Proton ARM64EC archive (optional mirror)
+        if: ${{ inputs.proton_url != '' }}
+        env:
+          PROTON_URL: ${{ inputs.proton_url }}
+        run: |
+          echo "Downloading Proton from mirror..."
+          curl -fL "$PROTON_URL" -o dist/crossout-fix/components/proton-arm64ec.tar.gz
+
+      - name: Write manifest
+        run: |
+          cat << EOF > dist/crossout-fix/manifest.json
+          {
+            "game": "Crossout Remastered",
+            "gpu_target": "Adreno 735 (Turnip ${TURNIP_TAG})",
+            "fex_arm64ec": ${{ inputs.use_fex_arm64ec }},
+            "notes": "Apply env/crossout.env and run env/fix_keyboard_focus.sh inside the Wine prefix before launching Crossout.exe"
+          }
+          EOF
+        env:
+          TURNIP_TAG: ${{ inputs.turnip_tag }}
+
+      - name: Upload Crossout compatibility bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: winnext-crossout-fix-bundle
+          path: dist/crossout-fix/
+          if-no-files-found: error
