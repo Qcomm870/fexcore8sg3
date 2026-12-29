@@ -1,0 +1,817 @@
+name: Build Turnip A735 Optimized (DroidDeck Base + A735 Tuning)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: 'Mesa branch, tag, or commit'
+        required: true
+        default: 'main'
+      build_target:
+        description: 'Build target: android, linux_glibc, or both'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - android
+          - linux_glibc
+      enable_perfetto:
+        description: 'Enable Perfetto GPU tracing in Turnip (1 = enabled, 0 = disabled)'
+        required: true
+        default: '0'
+
+jobs:
+  build-android:
+    if: ${{ github.event.inputs.build_target == 'android' || github.event.inputs.build_target == 'both' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies (Meson >= 1.7.0)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ninja-build pkg-config python3-pip python3-mako python3-jinja2 \
+            python3-yaml bison flex glslang-tools patchelf zip unzip \
+            curl wget git ccache jq
+          sudo pip3 install --break-system-packages -U 'meson>=1.7.0'
+          meson --version
+
+      - name: Clone Mesa + Droid-Deck/Drivers patches & apply A735 optimizations
+        env:
+          MESA_REF: ${{ github.event.inputs.mesa_ref }}
+        run: |
+          git clone --depth 1 https://github.com/Droid-Deck/Drivers.git dd-drivers
+          git clone --depth 1 --branch "$MESA_REF" \
+            https://gitlab.freedesktop.org/mesa/mesa.git mesa_ref
+
+          # 1. Apply official Droid-Deck Android patches from patches/series.json
+          python3 - << 'EOF'
+          import json, os, subprocess, sys
+
+          series_path = "dd-drivers/patches/series.json"
+          assert os.path.isfile(series_path), f"Missing {series_path}"
+          with open(series_path, "r", encoding="utf-8") as f:
+              series = json.load(f)
+
+          entries = series if isinstance(series, list) else series.get("patches", [])
+          applied = 0
+          for item in entries:
+              targets = item.get("targets", ["android", "linux"])
+              if "android" not in targets:
+                  continue
+              pfile = item.get("path") or item.get("file")
+              if not pfile:
+                  continue
+              full = os.path.join("dd-drivers", pfile) if not pfile.startswith("patches/") else os.path.join("dd-drivers", pfile)
+              if not os.path.isfile(full):
+                  full = os.path.join("dd-drivers/patches", pfile)
+              assert os.path.isfile(full), f"Patch file not found: {pfile}"
+              if full.endswith(".patch") or full.endswith(".diff"):
+                  print(f"[DD-PATCH] git apply {pfile}")
+                  r = subprocess.run(["git", "-C", "mesa_ref", "apply", os.path.abspath(full)])
+                  if r.returncode != 0:
+                      print(f"[WARN] Skipped/failed patch {pfile} (may already be in Mesa main)")
+                  else:
+                      applied += 1
+              elif full.endswith(".py"):
+                  print(f"[DD-SCRIPT] python3 {pfile}")
+                  r = subprocess.run([sys.executable, os.path.abspath(full), os.path.abspath("mesa_ref")], cwd="dd-drivers")
+                  if r.returncode != 0:
+                      r2 = subprocess.run([sys.executable, os.path.abspath(full)], cwd="mesa_ref")
+                      if r2.returncode != 0:
+                          print(f"[WARN] Script {pfile} exited non-zero")
+                      else:
+                          applied += 1
+                  else:
+                      applied += 1
+          print(f"[INFO] Applied {applied} Droid-Deck Android patches/scripts.")
+          EOF
+
+          # 2. Apply Adreno 735 optimizations on top (Block C 512KB removed!)
+          python3 - << 'EOF'
+          import os, re, subprocess
+
+          def extract_func_span(text, name_pattern):
+              m = re.search(rf'\b(?:{name_pattern})\s*\([^;{{}}]*\)\s*\{{', text, re.DOTALL)
+              if not m:
+                  return None
+              start = m.start()
+              brace_idx = m.end() - 1
+              depth = 0
+              in_str = None
+              in_line_comment = False
+              in_block_comment = False
+              i = brace_idx
+              n = len(text)
+              while i < n:
+                  ch = text[i]
+                  nxt = text[i + 1] if i + 1 < n else ""
+                  if in_line_comment:
+                      if ch == "\n": in_line_comment = False
+                  elif in_block_comment:
+                      if ch == "*" and nxt == "/":
+                          in_block_comment = False
+                          i += 1
+                  elif in_str:
+                      if ch == "\\": i += 1
+                      elif ch == in_str: in_str = None
+                  else:
+                      if ch == "/" and nxt == "/":
+                          in_line_comment = True; i += 1
+                      elif ch == "/" and nxt == "*":
+                          in_block_comment = True; i += 1
+                      elif ch in ('"', "'"): in_str = ch
+                      elif ch == "{": depth += 1
+                      elif ch == "}":
+                          depth -= 1
+                          if depth == 0: return start, i + 1
+                  i += 1
+              return None
+
+          # A: Runtime-gated RB_CCU_CNTL (TU_A735_ALLOW_CCU_CNTL=0 default)
+          cmd_cc = "mesa_ref/src/freedreno/vulkan/tu_cmd_buffer.cc"
+          with open(cmd_cc, "r", encoding="utf-8") as f: cmd_txt = f.read()
+          span = extract_func_span(cmd_txt, r"tu6_init_static_regs|tu7_init_static_regs|tu_emit_static_regs")
+          assert span is not None, "Block A failed"
+          fn_start, fn_end = span
+          fn_body = cmd_txt[fn_start:fn_end]
+          if "a735_allow_ccu_cntl" not in fn_body:
+              ccu_re = re.compile(r'([ \t]*)(tu_cs_emit_regs\s*\(\s*cs\s*,\s*(?:FD7_|A7XX_)?RB_CCU_CNTL\s*\([^;]*?\)\s*\)\s*;)', re.DOTALL)
+              def _wrap_ccu(m):
+                  ind, stmt = m.group(1), m.group(2)
+                  cond = "CHIP < A7XX || a735_allow_ccu_cntl()" if re.search(r'\bCHIP\b', stmt) else "a735_allow_ccu_cntl()"
+                  return f"{ind}if ({cond}) {{\n{ind}   {stmt}\n{ind}}}"
+              fn_new, n_ccu = ccu_re.subn(_wrap_ccu, fn_body, count=1)
+              assert n_ccu == 1, "Block A emit not found"
+              cmd_txt = cmd_txt[:fn_start] + fn_new + cmd_txt[fn_end:]
+              helper = (
+                  "static inline bool a735_allow_ccu_cntl(void) {\n"
+                  "   static const bool allow = []() {\n"
+                  '      const char *e = getenv("TU_A735_ALLOW_CCU_CNTL");\n'
+                  "      return e && e[0] == '1';\n"
+                  "   }();\n"
+                  "   return allow;\n"
+                  "}\n\n"
+              )
+              if "<stdlib.h>" not in cmd_txt and "<cstdlib>" not in cmd_txt:
+                  cmd_txt = "#include <stdlib.h>\n" + cmd_txt
+              incs = list(re.finditer(r'^[ \t]*#include\s+[<"][^>"]+[>"][^\n]*\n', cmd_txt, re.MULTILINE))
+              ins_pos = incs[-1].end() if incs else 0
+              cmd_txt = cmd_txt[:ins_pos] + "\n" + helper + cmd_txt[ins_pos:]
+              with open(cmd_cc, "w", encoding="utf-8") as f: f.write(cmd_txt)
+          print("[OK] Block A: RB_CCU_CNTL runtime-gated")
+
+          # B: 256KB min grow BO
+          cs_cc = "mesa_ref/src/freedreno/vulkan/tu_cs.cc"
+          with open(cs_cc, "r", encoding="utf-8") as f: ctxt = f.read()
+          ctxt_new, n_cs = re.subn(
+              r'(^[ \t]*)cs->next_bo_size\s*=\s*initial_size;',
+              r'\1cs->next_bo_size = (mode == TU_CS_MODE_GROW && initial_size < 262144) ? 262144 : initial_size;',
+              ctxt, count=1, flags=re.MULTILINE,
+          )
+          assert n_cs == 1, "Block B failed"
+          with open(cs_cc, "w", encoding="utf-8") as f: f.write(ctxt_new)
+          print("[OK] Block B: TU_CS_MODE_GROW min 256KB")
+
+          # D: max_unroll_iterations = 16
+          comp_c = "mesa_ref/src/freedreno/ir3/ir3_compiler.c"
+          with open(comp_c, "r", encoding="utf-8") as f: cmtxt = f.read()
+          cmtxt, n_u = re.subn(r'(\.max_unroll_iterations\s*=\s*)\d+', r'\g<1>16', cmtxt, count=1)
+          assert n_u == 1, "Block D failed"
+          with open(comp_c, "w", encoding="utf-8") as f: f.write(cmtxt)
+          print("[OK] Block D: max_unroll_iterations = 16")
+
+          # G: 2G shader cache + profiled autotuner
+          kgsl_cc = "mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
+          with open(kgsl_cc, "r", encoding="utf-8") as f: ktxt = f.read()
+          if "a735_default_shader_cache" not in ktxt:
+              ktxt += '\n#include <stdlib.h>\n__attribute__((constructor))\nstatic void a735_default_shader_cache(void) {\n    setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);\n    setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 0);\n    setenv("TU_AUTOTUNE_ALGO", "profiled", 0);\n}\n'
+              with open(kgsl_cc, "w", encoding="utf-8") as f: f.write(ktxt)
+          print("[OK] Block G: 2G cache + TU_AUTOTUNE_ALGO=profiled")
+
+          # G2: Zero-overhead TU_A735_TRACE=1
+          q_cc = "mesa_ref/src/freedreno/vulkan/tu_queue.cc"
+          with open(q_cc, "r", encoding="utf-8") as f: qtxt = f.read()
+          if "tu_a735_gmem_cnt" not in qtxt:
+              hdr_inc = '#include <inttypes.h>\n#include <stdlib.h>\n#include "util/log.h"\n#include "util/os_time.h"\n'
+              cnt_def = (
+                  'extern "C" { int tu_a735_trace_enabled = 0; uint64_t tu_a735_gmem_cnt = 0; uint64_t tu_a735_sysmem_cnt = 0; '
+                  'uint64_t tu_a735_cs_grow_cnt = 0; uint64_t tu_a735_sub_cnt = 0; }\n'
+                  '__attribute__((constructor)) static void tu_a735_init_trace(void) {\n'
+                  '   const char *e = getenv("TU_A735_TRACE");\n'
+                  '   tu_a735_trace_enabled = (e && e[0] == \'1\') ? 1 : 0;\n'
+                  '}\n'
+                  'extern "C" void tu_a735_maybe_log(void);\n'
+                  'extern "C" void tu_a735_maybe_log(void) {\n'
+                  '   if (__builtin_expect(tu_a735_trace_enabled, 0)) {\n'
+                  '      static uint64_t last_ns = 0;\n'
+                  '      uint64_t s = __atomic_add_fetch(&tu_a735_sub_cnt, 1, __ATOMIC_RELAXED);\n'
+                  '      int64_t now = os_time_get_nano();\n'
+                  '      uint64_t prev = __atomic_load_n(&last_ns, __ATOMIC_RELAXED);\n'
+                  '      if (now > 0 && (uint64_t)now - prev >= 5000000000ULL &&\n'
+                  '          __atomic_compare_exchange_n(&last_ns, &prev, (uint64_t)now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {\n'
+                  '         mesa_logi("[A735_TRACE] stat ticks=%" PRIu64 " gmem=%" PRIu64 " sysmem=%" PRIu64 " cs_grow=%" PRIu64,\n'
+                  '                   s, __atomic_load_n(&tu_a735_gmem_cnt, __ATOMIC_RELAXED),\n'
+                  '                   __atomic_load_n(&tu_a735_sysmem_cnt, __ATOMIC_RELAXED),\n'
+                  '                   __atomic_load_n(&tu_a735_cs_grow_cnt, __ATOMIC_RELAXED));\n'
+                  '      }\n'
+                  '   }\n'
+                  '}\n'
+              )
+              with open(q_cc, "w", encoding="utf-8") as f: f.write(hdr_inc + cnt_def + qtxt)
+          print("[OK] Block G2: TU_A735_TRACE=1")
+
+          # J: TU_A735_MUTABLE_UBWC default=4
+          img_cc = "mesa_ref/src/freedreno/vulkan/tu_image.cc"
+          with open(img_cc, "r", encoding="utf-8") as f: itxt = f.read()
+          m_ubwc = re.search(r'([ \t]*\} else if \(!mutable_ubwc_fc\) \{\n)(.*?)([ \t]*\} else \{\n[ \t]*is_mutable = true;)', itxt, re.DOTALL)
+          assert m_ubwc, "Block J failed"
+          ubwc_lines = [
+              "         } else if (!mutable_ubwc_fc) {",
+              "            static int allow_mutable_ubwc = -1;",
+              "            if (allow_mutable_ubwc < 0) {",
+              '               const char *e = getenv("TU_A735_MUTABLE_UBWC");',
+              "               allow_mutable_ubwc = e ? atoi(e) : 4;",
+              "            }",
+              "            bool r8g8_r16 = format_list_reinterprets_r8g8_r16(vk_format_to_pipe_format(image->vk.format), fmt_list);",
+              "            bool fmt_list_has_swaps = format_list_has_swaps(fmt_list);",
+              "            bool has_srgb = false, has_nonsrgb = false;",
+              "            bool has_float = false, has_nonfloat = false;",
+              "            if (fmt_list && fmt_list->viewFormatCount) {",
+              "               for (uint32_t fi = 0; fi < fmt_list->viewFormatCount; fi++) {",
+              "                  VkFormat vf = fmt_list->pViewFormats[fi];",
+              "                  if (vk_format_is_srgb(vf)) has_srgb = true; else has_nonsrgb = true;",
+              "                  if (util_format_is_float(vk_format_to_pipe_format(vf))) has_float = true; else has_nonfloat = true;",
+              "               }",
+              "            }",
+              "            bool srgb_mix = has_srgb && has_nonsrgb;",
+              "            bool float_mix = has_float && has_nonfloat;",
+              "            uint32_t bpp = vk_format_get_blocksize(image->vk.format);",
+              "            bool mode_ok = (allow_mutable_ubwc == 1) ||",
+              "                           (allow_mutable_ubwc == 2 && !float_mix) ||",
+              "                           (allow_mutable_ubwc == 3 && !srgb_mix) ||",
+              "                           (allow_mutable_ubwc == 4 && !srgb_mix && !float_mix) ||",
+              "                           (allow_mutable_ubwc == 5 && !srgb_mix && (!float_mix || bpp == 8)) ||",
+              "                           (allow_mutable_ubwc == 6 && !srgb_mix && (!float_mix || bpp == 4)) ||",
+              "                           (allow_mutable_ubwc == 7 && !srgb_mix && (!float_mix || bpp == 2));",
+              "            if (allow_mutable_ubwc > 0 && mode_ok && !r8g8_r16 && !fmt_list_has_swaps &&",
+              "                format_list_ubwc_possible(device, fmt_list, pCreateInfo)) {",
+              "               is_mutable = true;",
+              "            } else {",
+              "               if (ubwc_enabled) ubwc_enabled = false;",
+              "               if (r8g8_r16 || fmt_list_has_swaps) { ubwc_enabled = false; force_linear_tile = true; }",
+              "            }",
+              "         } else {",
+              "            is_mutable = true;",
+          ]
+          itxt_new = itxt[:m_ubwc.start()] + "\n".join(ubwc_lines) + itxt[m_ubwc.end():]
+          if "<stdlib.h>" not in itxt_new: itxt_new = "#include <stdlib.h>\n" + itxt_new
+          with open(img_cc, "w", encoding="utf-8") as f: f.write(itxt_new)
+          print("[OK] Block J: TU_A735_MUTABLE_UBWC default=4")
+
+          # K: autotuner (safe if Droid-Deck autotune_bandwidth.py already modified parts)
+          at_cc = "mesa_ref/src/freedreno/vulkan/tu_autotune.cc"
+          with open(at_cc, "r", encoding="utf-8") as f: atxt = f.read()
+          atxt, n1 = re.subn(r'(bool\s+ignore_small_rp\s*=\s*!config\.test\(mod_flag::TUNE_SMALL\)\s*&&\s*rp_state->drawcall_count\s*<\s*)5\b', r'\g<1>2', atxt, count=1)
+          atxt, n2 = re.subn(r'(if\s*\(\s*config\.test\(mod_flag::BIG_GMEM\)\s*&&\s*rp_state->drawcall_count\s*>=\s*)10\b', r'\g<1>4', atxt, count=1)
+          atxt, n3 = re.subn(r'(const\s+char\s*\*flags_env_str\s*=\s*os_get_option\("TU_AUTOTUNE_FLAGS"\);\s*\n[ \t]*uint32_t\s+mod_flags\s*=\s*)0\s*;', r'\g<1>static_cast<uint32_t>(mod_flag::BIG_GMEM);', atxt, count=1)
+          atxt, n4 = re.subn(r'gmem_bandwidth\s*=\s*\(\s*gmem_bandwidth\s*\*\s*11\s*\+\s*total_draw_call_bandwidth\s*\)\s*/\s*10\s*;', r'gmem_bandwidth = (gmem_bandwidth * 21 + total_draw_call_bandwidth * 2) / 20;', atxt, count=1)
+          atxt, n9 = re.subn(r'(constexpr\s+size_t\s+MAX_RP_HISTORIES\s*=\s*)1024\s*;', r'\g<1>2048;', atxt, count=1)
+          if "should_sample()" not in atxt:
+              bw = atxt
+              bw, n5 = re.subn(r'(exponential_average<uint32_t>\s+mean_samples_passed;\s*\n)', r'\g<1>      std::atomic<uint32_t> sample_count{0};\n      std::atomic<uint32_t> use_count{0};\n', bw, count=1)
+              bw, n6 = re.subn(r'(mean_samples_passed\.add\(samples\);\s*\n)', r'\g<1>         sample_count.fetch_add(1, std::memory_order_relaxed);\n', bw, count=1)
+              bw, n7 = re.subn(r'(void\s+update\s*\(\s*(?:const\s+)?uint32_t\s+samples\s*\)\s*\{[^}]+\}\s*\n)', r'\g<1>      bool should_sample() { uint32_t sc = sample_count.load(std::memory_order_relaxed); return sc < 16 || (use_count.fetch_add(1, std::memory_order_relaxed) & 63) == 0; }\n', bw, count=1)
+              bw, n8 = re.subn(r'([ \t]*)\*rp_ctx\s*=\s*cb_ctx\.attach_rp_entry\(\s*device\s*,\s*std::move\(history_handle\)\s*,\s*config\s*,\s*rp_state->drawcall_count\s*\)\s*;', r'\g<1>bool need_entry = true;\n\g<1>if (config.is_enabled(algorithm::BANDWIDTH) && !config.test(mod_flag::PREEMPT_OPTIMIZE)) need_entry = history.bandwidth.should_sample();\n\g<1>if (need_entry) *rp_ctx = cb_ctx.attach_rp_entry(device, std::move(history_handle), config, rp_state->drawcall_count);', bw, count=1)
+              if n5 == n6 == n7 == n8 == 1:
+                  if "<atomic>" not in bw: bw = "#include <atomic>\n" + bw
+                  atxt = bw
+                  print("[OK] Block K: should_sample() throttling added")
+              else:
+                  print(f"[INFO] Block K: should_sample() skipped ({n5}/{n6}/{n7}/{n8})")
+          with open(at_cc, "w", encoding="utf-8") as f: f.write(atxt)
+          print(f"[OK] Block K: tu_autotune.cc (small={n1}, big={n2}, flags={n3}, bw={n4}, hist={n9})")
+
+          print("=== git diff --stat ===")
+          print(subprocess.check_output(["git", "-C", "mesa_ref", "diff", "--stat"], text=True))
+          EOF
+
+          git -C mesa_ref add -A
+          git -C mesa_ref -c user.name="turnip-ci" -c user.email="ci@local" \
+            commit -m "Apply Droid-Deck Android patches + A735 optimizations" --allow-empty
+          echo "MESA_COMMIT=$(git -C mesa_ref rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Setup Android NDK
+        run: |
+          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
+            echo "NDK=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          else
+            wget -q https://dl.google.com/android/repository/android-ndk-r27d-linux.zip -O /tmp/ndk.zip
+            unzip -q /tmp/ndk.zip -d /tmp
+            echo "NDK=/tmp/android-ndk-r27d" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Android Turnip (Bionic / Adrenotools)
+        env:
+          ENABLE_PERFETTO: ${{ github.event.inputs.enable_perfetto }}
+        run: |
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          API=29
+          cat > android-aarch64.cross << CROSS
+          [binaries]
+          c = '${TOOLCHAIN}/aarch64-linux-android${API}-clang'
+          cpp = '${TOOLCHAIN}/aarch64-linux-android${API}-clang++'
+          ar = '${TOOLCHAIN}/llvm-ar'
+          strip = '${TOOLCHAIN}/llvm-strip'
+          pkgconfig = 'pkg-config'
+
+          [built-in options]
+          c_args = ['-march=armv8.2-a+dotprod+fp16', '-mtune=cortex-a720', '-flto=thin', '-fno-plt', '-fno-semantic-interposition', '-fomit-frame-pointer', '-fno-math-errno', '-fno-trapping-math', '-falign-functions=32', '-ffunction-sections', '-fdata-sections']
+          cpp_args = ['-march=armv8.2-a+dotprod+fp16', '-mtune=cortex-a720', '-flto=thin', '-fno-plt', '-fno-semantic-interposition', '-fomit-frame-pointer', '-fno-math-errno', '-fno-trapping-math', '-falign-functions=32', '-ffunction-sections', '-fdata-sections']
+          c_link_args = ['-flto=thin', '-fuse-ld=lld', '-Wl,--lto-O3', '-Wl,-O2', '-Wl,--gc-sections', '-Wl,--icf=safe']
+          cpp_link_args = ['-flto=thin', '-fuse-ld=lld', '-Wl,--lto-O3', '-Wl,-O2', '-Wl,--gc-sections', '-Wl,--icf=safe']
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8.2-a'
+          endian = 'little'
+          CROSS
+
+          PERFETTO_OPT="false"
+          if [ "$ENABLE_PERFETTO" = "1" ]; then PERFETTO_OPT="true"; fi
+
+          meson setup build-android mesa_ref \
+            --cross-file android-aarch64.cross \
+            -Dbuildtype=release \
+            -Db_ndebug=true \
+            -Dstrip=true \
+            -Dcpp_rtti=false \
+            -Dplatforms=android \
+            -Dplatform-sdk-version=${API} \
+            -Dandroid-stub=true \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dvulkan-layers= \
+            -Dfreedreno-kmds=kgsl \
+            -Dxmlconfig=disabled \
+            -Dllvm=disabled \
+            -Dopengl=false \
+            -Dgbm=disabled \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dperfetto="$PERFETTO_OPT" \
+            -Dvalgrind=disabled \
+            -Dandroid-libbacktrace=disabled \
+            -Dbuild-tests=false
+
+          ninja -C build-android
+
+          mkdir -p out/android
+          SO_PATH="$(find build-android -name "libvulkan_freedreno.so" | head -n 1)"
+          test -n "$SO_PATH"
+          cp -v "$SO_PATH" out/android/libvulkan_freedreno.so
+          ANDROID_SHA256="$(sha256sum out/android/libvulkan_freedreno.so | awk '{print $1}')"
+          cat > out/android/meta.json << META
+          {
+            "schemaVersion": 1,
+            "name": "Turnip A735 Optimized (DroidDeck)",
+            "description": "Droid-Deck Android patches + A735 tuning (Bionic, KGSL, stock devfreq)",
+            "author": "A735-Opt CI",
+            "packageVersion": "1",
+            "vendor": "Mesa",
+            "driverVersion": "A735-Opt",
+            "minApi": ${API},
+            "libraryName": "libvulkan_freedreno.so",
+            "mesaCommit": "${MESA_COMMIT}",
+            "sha256": "${ANDROID_SHA256}"
+          }
+          META
+          (cd out/android && zip -r ../Turnip-A735-Opt.zip libvulkan_freedreno.so meta.json)
+          ls -lh out/Turnip-A735-Opt.zip
+
+      - name: Upload Adrenotools A735 Optimized ZIP (Android)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Turnip-A735-Opt-Android
+          path: out/Turnip-A735-Opt.zip
+
+  build-linux-glibc:
+    if: ${{ github.event.inputs.build_target == 'linux_glibc' || github.event.inputs.build_target == 'both' }}
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native ARM64 glibc build dependencies (Meson >= 1.7.0)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ninja-build pkg-config python3-pip python3-mako python3-jinja2 \
+            python3-yaml bison flex glslang-tools patchelf zip unzip \
+            curl wget git ccache jq build-essential \
+            libdrm-dev libx11-dev libxext-dev libxfixes-dev libxshmfence-dev \
+            libxxf86vm-dev libxrandr-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-dri3-dev libxcb-present-dev libxcb-sync-dev libxcb-xfixes0-dev \
+            libxcb-shm0-dev libxcb-randr0-dev libwayland-dev wayland-protocols \
+            libwayland-egl-backend-dev libelf-dev zlib1g-dev libexpat1-dev
+          sudo pip3 install --break-system-packages -U 'meson>=1.7.0'
+          meson --version
+
+      - name: Clone Mesa + Droid-Deck/Drivers Linux patches & apply A735 optimizations
+        env:
+          MESA_REF: ${{ github.event.inputs.mesa_ref }}
+        run: |
+          git clone --depth 1 https://github.com/Droid-Deck/Drivers.git dd-drivers
+          git clone --depth 1 --branch "$MESA_REF" \
+            https://gitlab.freedesktop.org/mesa/mesa.git mesa_ref
+
+          # 1. Apply official Droid-Deck Linux glibc patches (critical for Steam & DroidDeck KGSL!)
+          python3 - << 'EOF'
+          import json, os, subprocess, sys
+
+          series_path = "dd-drivers/patches/series.json"
+          assert os.path.isfile(series_path), f"Missing {series_path}"
+          with open(series_path, "r", encoding="utf-8") as f:
+              series = json.load(f)
+
+          entries = series if isinstance(series, list) else series.get("patches", [])
+          applied = 0
+          for item in entries:
+              targets = item.get("targets", ["android", "linux"])
+              if "linux" not in targets:
+                  continue
+              pfile = item.get("path") or item.get("file")
+              if not pfile:
+                  continue
+              full = os.path.join("dd-drivers", pfile)
+              if not os.path.isfile(full):
+                  full = os.path.join("dd-drivers/patches", pfile)
+              assert os.path.isfile(full), f"Patch file not found: {pfile}"
+              if full.endswith(".patch") or full.endswith(".diff"):
+                  print(f"[DD-PATCH] git apply {pfile}")
+                  r = subprocess.run(["git", "-C", "mesa_ref", "apply", os.path.abspath(full)])
+                  if r.returncode != 0:
+                      print(f"[WARN] Skipped/failed patch {pfile} (may already be in Mesa main)")
+                  else:
+                      applied += 1
+              elif full.endswith(".py"):
+                  print(f"[DD-SCRIPT] python3 {pfile}")
+                  r = subprocess.run([sys.executable, os.path.abspath(full), os.path.abspath("mesa_ref")], cwd="dd-drivers")
+                  if r.returncode != 0:
+                      r2 = subprocess.run([sys.executable, os.path.abspath(full)], cwd="mesa_ref")
+                      if r2.returncode != 0:
+                          print(f"[WARN] Script {pfile} exited non-zero")
+                      else:
+                          applied += 1
+                  else:
+                      applied += 1
+          print(f"[INFO] Applied {applied} Droid-Deck Linux glibc patches/scripts.")
+          EOF
+
+          # 2. Apply Adreno 735 optimizations on top (Block C 512KB removed!)
+          python3 - << 'EOF'
+          import os, re, subprocess
+
+          def extract_func_span(text, name_pattern):
+              m = re.search(rf'\b(?:{name_pattern})\s*\([^;{{}}]*\)\s*\{{', text, re.DOTALL)
+              if not m:
+                  return None
+              start = m.start()
+              brace_idx = m.end() - 1
+              depth = 0
+              in_str = None
+              in_line_comment = False
+              in_block_comment = False
+              i = brace_idx
+              n = len(text)
+              while i < n:
+                  ch = text[i]
+                  nxt = text[i + 1] if i + 1 < n else ""
+                  if in_line_comment:
+                      if ch == "\n": in_line_comment = False
+                  elif in_block_comment:
+                      if ch == "*" and nxt == "/":
+                          in_block_comment = False
+                          i += 1
+                  elif in_str:
+                      if ch == "\\": i += 1
+                      elif ch == in_str: in_str = None
+                  else:
+                      if ch == "/" and nxt == "/":
+                          in_line_comment = True; i += 1
+                      elif ch == "/" and nxt == "*":
+                          in_block_comment = True; i += 1
+                      elif ch in ('"', "'"): in_str = ch
+                      elif ch == "{": depth += 1
+                      elif ch == "}":
+                          depth -= 1
+                          if depth == 0: return start, i + 1
+                  i += 1
+              return None
+
+          # A: Runtime-gated RB_CCU_CNTL
+          cmd_cc = "mesa_ref/src/freedreno/vulkan/tu_cmd_buffer.cc"
+          with open(cmd_cc, "r", encoding="utf-8") as f: cmd_txt = f.read()
+          span = extract_func_span(cmd_txt, r"tu6_init_static_regs|tu7_init_static_regs|tu_emit_static_regs")
+          assert span is not None, "Block A failed"
+          fn_start, fn_end = span
+          fn_body = cmd_txt[fn_start:fn_end]
+          if "a735_allow_ccu_cntl" not in fn_body:
+              ccu_re = re.compile(r'([ \t]*)(tu_cs_emit_regs\s*\(\s*cs\s*,\s*(?:FD7_|A7XX_)?RB_CCU_CNTL\s*\([^;]*?\)\s*\)\s*;)', re.DOTALL)
+              def _wrap_ccu(m):
+                  ind, stmt = m.group(1), m.group(2)
+                  cond = "CHIP < A7XX || a735_allow_ccu_cntl()" if re.search(r'\bCHIP\b', stmt) else "a735_allow_ccu_cntl()"
+                  return f"{ind}if ({cond}) {{\n{ind}   {stmt}\n{ind}}}"
+              fn_new, n_ccu = ccu_re.subn(_wrap_ccu, fn_body, count=1)
+              assert n_ccu == 1, "Block A emit not found"
+              cmd_txt = cmd_txt[:fn_start] + fn_new + cmd_txt[fn_end:]
+              helper = (
+                  "static inline bool a735_allow_ccu_cntl(void) {\n"
+                  "   static const bool allow = []() {\n"
+                  '      const char *e = getenv("TU_A735_ALLOW_CCU_CNTL");\n'
+                  "      return e && e[0] == '1';\n"
+                  "   }();\n"
+                  "   return allow;\n"
+                  "}\n\n"
+              )
+              if "<stdlib.h>" not in cmd_txt and "<cstdlib>" not in cmd_txt:
+                  cmd_txt = "#include <stdlib.h>\n" + cmd_txt
+              incs = list(re.finditer(r'^[ \t]*#include\s+[<"][^>"]+[>"][^\n]*\n', cmd_txt, re.MULTILINE))
+              ins_pos = incs[-1].end() if incs else 0
+              cmd_txt = cmd_txt[:ins_pos] + "\n" + helper + cmd_txt[ins_pos:]
+              with open(cmd_cc, "w", encoding="utf-8") as f: f.write(cmd_txt)
+
+          # B: 256KB min grow BO
+          cs_cc = "mesa_ref/src/freedreno/vulkan/tu_cs.cc"
+          with open(cs_cc, "r", encoding="utf-8") as f: ctxt = f.read()
+          ctxt_new, n_cs = re.subn(
+              r'(^[ \t]*)cs->next_bo_size\s*=\s*initial_size;',
+              r'\1cs->next_bo_size = (mode == TU_CS_MODE_GROW && initial_size < 262144) ? 262144 : initial_size;',
+              ctxt, count=1, flags=re.MULTILINE,
+          )
+          assert n_cs == 1, "Block B failed"
+          with open(cs_cc, "w", encoding="utf-8") as f: f.write(ctxt_new)
+
+          # D: max_unroll_iterations = 16
+          comp_c = "mesa_ref/src/freedreno/ir3/ir3_compiler.c"
+          with open(comp_c, "r", encoding="utf-8") as f: cmtxt = f.read()
+          cmtxt, n_u = re.subn(r'(\.max_unroll_iterations\s*=\s*)\d+', r'\g<1>16', cmtxt, count=1)
+          assert n_u == 1, "Block D failed"
+          with open(comp_c, "w", encoding="utf-8") as f: f.write(cmtxt)
+
+          # G: 2G shader cache + profiled autotuner
+          kgsl_cc = "mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
+          with open(kgsl_cc, "r", encoding="utf-8") as f: ktxt = f.read()
+          if "a735_default_shader_cache" not in ktxt:
+              ktxt += '\n#include <stdlib.h>\n__attribute__((constructor))\nstatic void a735_default_shader_cache(void) {\n    setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);\n    setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 0);\n    setenv("TU_AUTOTUNE_ALGO", "profiled", 0);\n}\n'
+              with open(kgsl_cc, "w", encoding="utf-8") as f: f.write(ktxt)
+
+          # G2: TU_A735_TRACE=1
+          q_cc = "mesa_ref/src/freedreno/vulkan/tu_queue.cc"
+          with open(q_cc, "r", encoding="utf-8") as f: qtxt = f.read()
+          if "tu_a735_gmem_cnt" not in qtxt:
+              hdr_inc = '#include <inttypes.h>\n#include <stdlib.h>\n#include "util/log.h"\n#include "util/os_time.h"\n'
+              cnt_def = (
+                  'extern "C" { int tu_a735_trace_enabled = 0; uint64_t tu_a735_gmem_cnt = 0; uint64_t tu_a735_sysmem_cnt = 0; '
+                  'uint64_t tu_a735_cs_grow_cnt = 0; uint64_t tu_a735_sub_cnt = 0; }\n'
+                  '__attribute__((constructor)) static void tu_a735_init_trace(void) {\n'
+                  '   const char *e = getenv("TU_A735_TRACE");\n'
+                  '   tu_a735_trace_enabled = (e && e[0] == \'1\') ? 1 : 0;\n'
+                  '}\n'
+                  'extern "C" void tu_a735_maybe_log(void);\n'
+                  'extern "C" void tu_a735_maybe_log(void) {\n'
+                  '   if (__builtin_expect(tu_a735_trace_enabled, 0)) {\n'
+                  '      static uint64_t last_ns = 0;\n'
+                  '      uint64_t s = __atomic_add_fetch(&tu_a735_sub_cnt, 1, __ATOMIC_RELAXED);\n'
+                  '      int64_t now = os_time_get_nano();\n'
+                  '      uint64_t prev = __atomic_load_n(&last_ns, __ATOMIC_RELAXED);\n'
+                  '      if (now > 0 && (uint64_t)now - prev >= 5000000000ULL &&\n'
+                  '          __atomic_compare_exchange_n(&last_ns, &prev, (uint64_t)now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {\n'
+                  '         mesa_logi("[A735_TRACE] stat ticks=%" PRIu64 " gmem=%" PRIu64 " sysmem=%" PRIu64 " cs_grow=%" PRIu64,\n'
+                  '                   s, __atomic_load_n(&tu_a735_gmem_cnt, __ATOMIC_RELAXED),\n'
+                  '                   __atomic_load_n(&tu_a735_sysmem_cnt, __ATOMIC_RELAXED),\n'
+                  '                   __atomic_load_n(&tu_a735_cs_grow_cnt, __ATOMIC_RELAXED));\n'
+                  '      }\n'
+                  '   }\n'
+                  '}\n'
+              )
+              with open(q_cc, "w", encoding="utf-8") as f: f.write(hdr_inc + cnt_def + qtxt)
+
+          # J: TU_A735_MUTABLE_UBWC default=4
+          img_cc = "mesa_ref/src/freedreno/vulkan/tu_image.cc"
+          with open(img_cc, "r", encoding="utf-8") as f: itxt = f.read()
+          m_ubwc = re.search(r'([ \t]*\} else if \(!mutable_ubwc_fc\) \{\n)(.*?)([ \t]*\} else \{\n[ \t]*is_mutable = true;)', itxt, re.DOTALL)
+          assert m_ubwc, "Block J failed"
+          ubwc_lines = [
+              "         } else if (!mutable_ubwc_fc) {",
+              "            static int allow_mutable_ubwc = -1;",
+              "            if (allow_mutable_ubwc < 0) {",
+              '               const char *e = getenv("TU_A735_MUTABLE_UBWC");',
+              "               allow_mutable_ubwc = e ? atoi(e) : 4;",
+              "            }",
+              "            bool r8g8_r16 = format_list_reinterprets_r8g8_r16(vk_format_to_pipe_format(image->vk.format), fmt_list);",
+              "            bool fmt_list_has_swaps = format_list_has_swaps(fmt_list);",
+              "            bool has_srgb = false, has_nonsrgb = false;",
+              "            bool has_float = false, has_nonfloat = false;",
+              "            if (fmt_list && fmt_list->viewFormatCount) {",
+              "               for (uint32_t fi = 0; fi < fmt_list->viewFormatCount; fi++) {",
+              "                  VkFormat vf = fmt_list->pViewFormats[fi];",
+              "                  if (vk_format_is_srgb(vf)) has_srgb = true; else has_nonsrgb = true;",
+              "                  if (util_format_is_float(vk_format_to_pipe_format(vf))) has_float = true; else has_nonfloat = true;",
+              "               }",
+              "            }",
+              "            bool srgb_mix = has_srgb && has_nonsrgb;",
+              "            bool float_mix = has_float && has_nonfloat;",
+              "            uint32_t bpp = vk_format_get_blocksize(image->vk.format);",
+              "            bool mode_ok = (allow_mutable_ubwc == 1) ||",
+              "                           (allow_mutable_ubwc == 2 && !float_mix) ||",
+              "                           (allow_mutable_ubwc == 3 && !srgb_mix) ||",
+              "                           (allow_mutable_ubwc == 4 && !srgb_mix && !float_mix) ||",
+              "                           (allow_mutable_ubwc == 5 && !srgb_mix && (!float_mix || bpp == 8)) ||",
+              "                           (allow_mutable_ubwc == 6 && !srgb_mix && (!float_mix || bpp == 4)) ||",
+              "                           (allow_mutable_ubwc == 7 && !srgb_mix && (!float_mix || bpp == 2));",
+              "            if (allow_mutable_ubwc > 0 && mode_ok && !r8g8_r16 && !fmt_list_has_swaps &&",
+              "                format_list_ubwc_possible(device, fmt_list, pCreateInfo)) {",
+              "               is_mutable = true;",
+              "            } else {",
+              "               if (ubwc_enabled) ubwc_enabled = false;",
+              "               if (r8g8_r16 || fmt_list_has_swaps) { ubwc_enabled = false; force_linear_tile = true; }",
+              "            }",
+              "         } else {",
+              "            is_mutable = true;",
+          ]
+          itxt_new = itxt[:m_ubwc.start()] + "\n".join(ubwc_lines) + itxt[m_ubwc.end():]
+          if "<stdlib.h>" not in itxt_new: itxt_new = "#include <stdlib.h>\n" + itxt_new
+          with open(img_cc, "w", encoding="utf-8") as f: f.write(itxt_new)
+
+          # K: autotuner
+          at_cc = "mesa_ref/src/freedreno/vulkan/tu_autotune.cc"
+          with open(at_cc, "r", encoding="utf-8") as f: atxt = f.read()
+          atxt, n1 = re.subn(r'(bool\s+ignore_small_rp\s*=\s*!config\.test\(mod_flag::TUNE_SMALL\)\s*&&\s*rp_state->drawcall_count\s*<\s*)5\b', r'\g<1>2', atxt, count=1)
+          atxt, n2 = re.subn(r'(if\s*\(\s*config\.test\(mod_flag::BIG_GMEM\)\s*&&\s*rp_state->drawcall_count\s*>=\s*)10\b', r'\g<1>4', atxt, count=1)
+          atxt, n3 = re.subn(r'(const\s+char\s*\*flags_env_str\s*=\s*os_get_option\("TU_AUTOTUNE_FLAGS"\);\s*\n[ \t]*uint32_t\s+mod_flags\s*=\s*)0\s*;', r'\g<1>static_cast<uint32_t>(mod_flag::BIG_GMEM);', atxt, count=1)
+          atxt, n4 = re.subn(r'gmem_bandwidth\s*=\s*\(\s*gmem_bandwidth\s*\*\s*11\s*\+\s*total_draw_call_bandwidth\s*\)\s*/\s*10\s*;', r'gmem_bandwidth = (gmem_bandwidth * 21 + total_draw_call_bandwidth * 2) / 20;', atxt, count=1)
+          atxt, n9 = re.subn(r'(constexpr\s+size_t\s+MAX_RP_HISTORIES\s*=\s*)1024\s*;', r'\g<1>2048;', atxt, count=1)
+          if "should_sample()" not in atxt:
+              bw = atxt
+              bw, n5 = re.subn(r'(exponential_average<uint32_t>\s+mean_samples_passed;\s*\n)', r'\g<1>      std::atomic<uint32_t> sample_count{0};\n      std::atomic<uint32_t> use_count{0};\n', bw, count=1)
+              bw, n6 = re.subn(r'(mean_samples_passed\.add\(samples\);\s*\n)', r'\g<1>         sample_count.fetch_add(1, std::memory_order_relaxed);\n', bw, count=1)
+              bw, n7 = re.subn(r'(void\s+update\s*\(\s*(?:const\s+)?uint32_t\s+samples\s*\)\s*\{[^}]+\}\s*\n)', r'\g<1>      bool should_sample() { uint32_t sc = sample_count.load(std::memory_order_relaxed); return sc < 16 || (use_count.fetch_add(1, std::memory_order_relaxed) & 63) == 0; }\n', bw, count=1)
+              bw, n8 = re.subn(r'([ \t]*)\*rp_ctx\s*=\s*cb_ctx\.attach_rp_entry\(\s*device\s*,\s*std::move\(history_handle\)\s*,\s*config\s*,\s*rp_state->drawcall_count\s*\)\s*;', r'\g<1>bool need_entry = true;\n\g<1>if (config.is_enabled(algorithm::BANDWIDTH) && !config.test(mod_flag::PREEMPT_OPTIMIZE)) need_entry = history.bandwidth.should_sample();\n\g<1>if (need_entry) *rp_ctx = cb_ctx.attach_rp_entry(device, std::move(history_handle), config, rp_state->drawcall_count);', bw, count=1)
+              if n5 == n6 == n7 == n8 == 1:
+                  if "<atomic>" not in bw: bw = "#include <atomic>\n" + bw
+                  atxt = bw
+                  print("[OK] Block K: should_sample() throttling added")
+              else:
+                  print(f"[INFO] Block K: should_sample() skipped ({n5}/{n6}/{n7}/{n8})")
+          with open(at_cc, "w", encoding="utf-8") as f: f.write(atxt)
+          print(f"[OK] Block K: tu_autotune.cc (small={n1}, big={n2}, flags={n3}, bw={n4}, hist={n9})")
+
+          print("=== git diff --stat (linux glibc) ===")
+          print(subprocess.check_output(["git", "-C", "mesa_ref", "diff", "--stat"], text=True))
+          EOF
+
+          git -C mesa_ref add -A
+          git -C mesa_ref -c user.name="turnip-ci" -c user.email="ci@local" \
+            commit -m "Apply Droid-Deck Linux patches + A735 optimizations" --allow-empty
+          echo "MESA_COMMIT=$(git -C mesa_ref rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Build Linux ARM64 Turnip (glibc / DroidDeck)
+        env:
+          ENABLE_PERFETTO: ${{ github.event.inputs.enable_perfetto }}
+        run: |
+          PERFETTO_OPT="false"
+          if [ "$ENABLE_PERFETTO" = "1" ]; then PERFETTO_OPT="true"; fi
+
+          TUNE_FLAG=""
+          for cand in cortex-a720 cortex-a715 cortex-a710; do
+            if cc -march=armv8.2-a+dotprod+fp16 -mtune="$cand" -x c -c /dev/null -o /dev/null 2>/dev/null; then
+              TUNE_FLAG="-mtune=$cand"
+              break
+            fi
+          done
+          echo "[INFO] Using GCC arch flags: -march=armv8.2-a+dotprod+fp16 $TUNE_FLAG"
+          CFLAGS="-march=armv8.2-a+dotprod+fp16 ${TUNE_FLAG} -fno-plt -fomit-frame-pointer" \
+          CXXFLAGS="-march=armv8.2-a+dotprod+fp16 ${TUNE_FLAG} -fno-plt -fomit-frame-pointer" \
+          meson setup build-linux-glibc mesa_ref \
+            -Dbuildtype=release \
+            -Db_ndebug=true \
+            -Dstrip=true \
+            -Dplatforms=x11,wayland \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dvulkan-layers= \
+            -Dfreedreno-kmds=kgsl,msm \
+            -Dllvm=disabled \
+            -Dopengl=false \
+            -Dgbm=disabled \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dxmlconfig=disabled \
+            -Dperfetto="$PERFETTO_OPT" \
+            -Dvalgrind=disabled \
+            -Dbuild-tests=false
+
+          ninja -C build-linux-glibc
+
+          mkdir -p out/linux
+          LINUX_SO="$(find build-linux-glibc -name "libvulkan_freedreno.so" | head -n 1)"
+          test -n "$LINUX_SO"
+          cp -v "$LINUX_SO" out/linux/libvulkan_freedreno.so
+          file out/linux/libvulkan_freedreno.so
+          if readelf -d out/linux/libvulkan_freedreno.so | grep -q "libc\.so$"; then
+            echo "ERROR: Linked against Android Bionic libc.so instead of glibc!"
+            exit 1
+          fi
+          LINUX_SHA256="$(sha256sum out/linux/libvulkan_freedreno.so | awk '{print $1}')"
+          cat > out/linux/meta.json << META
+          {
+            "schemaVersion": 1,
+            "name": "Turnip A735 Optimized (Linux glibc)",
+            "description": "Droid-Deck Linux KGSL patches + A735 tuning (glibc, KGSL + MSM, stock devfreq)",
+            "author": "A735-Opt CI",
+            "driverVersion": "A735-Opt",
+            "platform": "linux",
+            "arch": "aarch64",
+            "libc": "glibc",
+            "libraryName": "libvulkan_freedreno.so",
+            "mesaCommit": "${MESA_COMMIT}",
+            "sha256": "${LINUX_SHA256}"
+          }
+          META
+          (cd out/linux && zip -r ../Turnip-A735-Opt-Linux.zip libvulkan_freedreno.so meta.json)
+          ls -lh out/Turnip-A735-Opt-Linux.zip
+
+      - name: Upload Turnip A735 Linux glibc ZIP (DroidDeck runtime)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Turnip-A735-Opt-Linux-glibc
+          path: out/Turnip-A735-Opt-Linux.zip
+
+  package-droiddeck-bundle:
+    if: ${{ github.event.inputs.build_target == 'both' }}
+    needs: [build-android, build-linux-glibc]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Android artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Turnip-A735-Opt-Android
+          path: dl/android
+
+      - name: Download Linux glibc artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Turnip-A735-Opt-Linux-glibc
+          path: dl/linux
+
+      - name: Create DroidDeck All-in-One Bundle
+        run: |
+          mkdir -p out/bundle/android out/bundle/linux
+          unzip -o dl/android/Turnip-A735-Opt.zip -d out/bundle/android
+          unzip -o dl/linux/Turnip-A735-Opt-Linux.zip -d out/bundle/linux
+
+          ANDROID_SHA256="$(sha256sum out/bundle/android/libvulkan_freedreno.so | awk '{print $1}')"
+          LINUX_SHA256="$(sha256sum out/bundle/linux/libvulkan_freedreno.so | awk '{print $1}')"
+          MESA_COMMIT="$(jq -r '.mesaCommit // "unknown"' out/bundle/android/meta.json)"
+          cat > out/bundle/manifest.json << MANIFEST
+          {
+            "schemaVersion": 1,
+            "package": "Turnip-A735-Opt",
+            "version": "A735-Opt",
+            "mesa": {
+              "commit": "${MESA_COMMIT}"
+            },
+            "drivers": {
+              "android": {
+                "path": "android/libvulkan_freedreno.so",
+                "meta": "android/meta.json",
+                "platform": "android",
+                "libc": "bionic",
+                "sha256": "${ANDROID_SHA256}"
+              },
+              "linux": {
+                "path": "linux/libvulkan_freedreno.so",
+                "meta": "linux/meta.json",
+                "platform": "linux",
+                "libc": "glibc",
+                "sha256": "${LINUX_SHA256}"
+              }
+            }
+          }
+          MANIFEST
+          (cd out/bundle && zip -r ../Turnip-A735-Opt-DroidDeck-Bundle.zip manifest.json android linux)
+          ls -lh out/Turnip-A735-Opt-DroidDeck-Bundle.zip
+
+      - name: Upload DroidDeck Bundle ZIP (Android + Linux glibc)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Turnip-A735-Opt-DroidDeck-Bundle
+          path: out/Turnip-A735-Opt-DroidDeck-Bundle.zip
