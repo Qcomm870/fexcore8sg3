@@ -823,8 +823,16 @@ jobs:
           PERFETTO_OPT="false"
           if [ "$ENABLE_PERFETTO" = "1" ]; then PERFETTO_OPT="true"; fi
 
-          CFLAGS="-march=armv8.2-a+dotprod+fp16 -mtune=cortex-a720 -fno-plt -fomit-frame-pointer" \
-          CXXFLAGS="-march=armv8.2-a+dotprod+fp16 -mtune=cortex-a720 -fno-plt -fomit-frame-pointer" \
+          TUNE_FLAG=""
+          for cand in cortex-a720 cortex-a715 cortex-a710; do
+            if cc -march=armv8.2-a+dotprod+fp16 -mtune="$cand" -x c -c /dev/null -o /dev/null 2>/dev/null; then
+              TUNE_FLAG="-mtune=$cand"
+              break
+            fi
+          done
+          echo "[INFO] Using GCC arch flags: -march=armv8.2-a+dotprod+fp16 $TUNE_FLAG"
+          CFLAGS="-march=armv8.2-a+dotprod+fp16 ${TUNE_FLAG} -fno-plt -fomit-frame-pointer" \
+          CXXFLAGS="-march=armv8.2-a+dotprod+fp16 ${TUNE_FLAG} -fno-plt -fomit-frame-pointer" \
           meson setup build-linux-glibc mesa_ref \
             -Dbuildtype=release \
             -Db_ndebug=true \
