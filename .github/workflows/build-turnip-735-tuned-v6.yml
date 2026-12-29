@@ -1,0 +1,747 @@
+name: Build Turnip A735 Optimized
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: 'Mesa branch, tag, or commit'
+        required: true
+        default: 'main'
+      fs_fast_math:
+        description: 'Relax FS FP32 math in ir3_optimize_loop (1 = enabled, 0 = strict IEEE)'
+        required: true
+        default: '0'
+      enable_perfetto:
+        description: 'Enable Perfetto GPU tracing in Turnip (1 = enabled, 0 = disabled)'
+        required: true
+        default: '0'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-turnip-a735-${{ github.event.inputs.mesa_ref }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-turnip-a735-${{ github.event.inputs.mesa_ref }}-
+            ccache-turnip-a735-
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            meson ninja-build pkg-config python3-mako python3-jinja2 \
+            python3-yaml bison flex glslang-tools patchelf zip unzip \
+            curl wget git ccache
+
+      - name: Clone repos & apply stable Turnip/IR3 A735 optimizations
+        env:
+          FS_FAST_MATH: ${{ github.event.inputs.fs_fast_math }}
+          ENABLE_PERFETTO: ${{ github.event.inputs.enable_perfetto }}
+          MESA_REF: ${{ github.event.inputs.mesa_ref }}
+        run: |
+          git clone --depth 1 https://github.com/WinNative-Emu/Drivers.git wn-drivers
+          git clone --depth 1 --branch "$MESA_REF" \
+            https://gitlab.freedesktop.org/mesa/mesa.git wn-drivers/mesa_ref
+
+          # 2. Pure Mesa/Freedreno/IR3 A735 optimizations (NO forced GPU clocks / NO PWR_MAX)
+          python3 - << 'EOF'
+          import os
+          import re
+          import subprocess
+
+          fs_fast_math = os.environ.get("FS_FAST_MATH", "0") == "1"
+          enable_perfetto = os.environ.get("ENABLE_PERFETTO", "0") == "1"
+
+          # --- A. Skip RB_CCU_CNTL (0x8e07) in tu6_init_static_regs on A7XX (KGSL cp_protect rejects 0x8e07 even on PIPE_BR) ---
+          cmd_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cmd_buffer.cc"
+          with open(cmd_cc, "r", encoding="utf-8") as f:
+              cmd_txt = f.read()
+
+          m_fn = re.search(
+              r'(tu6_init_static_regs\s*\([^)]*\)\s*\{.*?\n\})',
+              cmd_txt,
+              re.DOTALL,
+          )
+          assert m_fn, "Could not locate tu6_init_static_regs in tu_cmd_buffer.cc"
+          fn_body = m_fn.group(1)
+
+          if "a735_skip_rb_ccu_cntl" not in fn_body:
+              fn_new, n_ccu = re.subn(
+                  r'([ \t]*)(tu_cs_emit_regs\s*\(\s*cs\s*,\s*RB_CCU_CNTL\s*\(\s*A7XX\b[^;]*?\)\s*\)\s*;)',
+                  lambda m: (
+                      f"{m.group(1)}/* a735_skip_rb_ccu_cntl: KGSL cp_protect blocks 0x8e07 on A735 even on PIPE_BR */\n"
+                      f"{m.group(1)}if (false) {{\n"
+                      f"{m.group(1)}   {m.group(2)}\n"
+                      f"{m.group(1)}}}"
+                  ),
+                  fn_body,
+                  count=1,
+                  flags=re.DOTALL,
+              )
+              assert n_ccu == 1, f"RB_CCU_CNTL(A7XX, ...) matched {n_ccu} times in tu6_init_static_regs"
+              cmd_txt = cmd_txt[:m_fn.start(1)] + fn_new + cmd_txt[m_fn.end(1):]
+              with open(cmd_cc, "w", encoding="utf-8") as f:
+                  f.write(cmd_txt)
+              print("[APPLIED] Disabled RB_CCU_CNTL(A7XX) write in tu6_init_static_regs (fixes 0x10008e07 AHB bus error).")
+
+          # --- B. 256KB minimum grow BO size in tu_cs_init (reduces BO alloc ioctls) ---
+          cs_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_cs.cc"
+          with open(cs_cc, "r", encoding="utf-8") as f:
+              ctxt = f.read()
+          ctxt_new, n_cs = re.subn(
+              r'(^[ \t]*)cs->next_bo_size\s*=\s*initial_size;',
+              r'\1cs->next_bo_size = (mode == TU_CS_MODE_GROW && initial_size < 262144) ? 262144 : initial_size;',
+              ctxt,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          assert n_cs == 1, "Failed to patch cs->next_bo_size in tu_cs.cc"
+          with open(cs_cc, "w", encoding="utf-8") as f:
+              f.write(ctxt_new)
+          print("[APPLIED] Raised minimum TU_CS_MODE_GROW BO size to 256KB in tu_cs.cc.")
+
+          # --- C. Inspect & tune FD735 in freedreno_devices.py (preserve silicon errata!) ---
+          dev_py = "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"
+          with open(dev_py, "r", encoding="utf-8") as f:
+              dtxt = f.read()
+
+          m_fd735 = re.search(
+              r'(add_gpus\(\s*\[[^\]]*name="FD735"[^\]]*\],\s*A6xxGPUInfo\(\s*CHIP\.A7XX,\s*\[)([^\]]+)(\],)',
+              dtxt,
+              re.DOTALL,
+          )
+          if m_fd735:
+              props_list_str = m_fd735.group(2)
+              inherited_text = props_list_str
+              for blk_name in re.findall(r'\b(a7xx_\w+)\b', props_list_str):
+                  m_blk = re.search(rf'{blk_name}\s*=\s*(?:A7XXProps|GPUProps)\s*\((.*?)\n\)', dtxt, re.DOTALL)
+                  if m_blk:
+                      inherited_text += "\n" + m_blk.group(1)
+
+              safe_a735_perf_props = {
+                  "load_inline_uniforms_via_preamble_ldgk": "True",
+                  "load_shader_consts_via_preamble": "True",
+              }
+              to_add = [
+                  f"{k} = {v}"
+                  for k, v in safe_a735_perf_props.items()
+                  if re.search(rf'\b{k}\b', dtxt) and not re.search(rf'\b{k}\s*=', inherited_text)
+              ]
+              if to_add:
+                  new_props_str = props_list_str.rstrip() + ", GPUProps(" + ", ".join(to_add) + ")"
+                  dtxt_new = dtxt[:m_fd735.start(2)] + new_props_str + dtxt[m_fd735.end(2):]
+                  compile(dtxt_new, dev_py, "exec")
+                  with open(dev_py, "w", encoding="utf-8") as f:
+                      f.write(dtxt_new)
+                  print(f"[APPLIED] Extended FD735 GPUProps with: {', '.join(to_add)}")
+              else:
+                  print("[INFO] FD735 already inherits all safe A735 preamble/uniform perf props.")
+          else:
+              print("[WARN] FD735 inline props list regex did not match in freedreno_devices.py.")
+
+          # --- D. Keep max_unroll_iterations >= 32 in ir3_compiler.c ---
+          comp_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_compiler.c"
+          with open(comp_c, "r", encoding="utf-8") as f:
+              cmtxt = f.read()
+          m_unroll = re.search(r'\.max_unroll_iterations\s*=\s*(\d+)', cmtxt)
+          if m_unroll:
+              val = int(m_unroll.group(1))
+              if val < 32:
+                  cmtxt = re.sub(r'(\.max_unroll_iterations\s*=\s*)\d+', r'\g<1>32', cmtxt)
+                  with open(comp_c, "w", encoding="utf-8") as f:
+                      f.write(cmtxt)
+                  print(f"[APPLIED] Raised max_unroll_iterations from {val} to 32 in ir3_compiler.c.")
+              else:
+                  print(f"[INFO] max_unroll_iterations is already {val} (>= 32).")
+
+          # --- E. Optional Fragment Shader Fast-Math (off by default for stability) ---
+          if fs_fast_math:
+              nir_h = "wn-drivers/mesa_ref/src/compiler/nir/nir.h"
+              enums_h = "wn-drivers/mesa_ref/src/compiler/shader_enums.h"
+              ir3_nir_c = "wn-drivers/mesa_ref/src/freedreno/ir3/ir3_nir.c"
+              with open(nir_h, "r", encoding="utf-8") as f:
+                  nh_txt = f.read()
+              eh_txt = ""
+              if os.path.isfile(enums_h):
+                  with open(enums_h, "r", encoding="utf-8") as f:
+                      eh_txt = f.read()
+
+              has_fp_math_ctrl = "fp_math_ctrl" in nh_txt
+              has_nir_fp_fast_math = "nir_fp_fast_math" in nh_txt
+              has_nir_fp_exact = "nir_fp_exact" in nh_txt
+              has_exact_field = bool(re.search(r'\bbool\s+exact\s*;', nh_txt))
+
+              alu_stmt = None
+              if has_fp_math_ctrl and has_nir_fp_fast_math:
+                  alu_stmt = "               nir_instr_as_alu(instr)->fp_math_ctrl |= nir_fp_fast_math;"
+              elif has_fp_math_ctrl and has_nir_fp_exact:
+                  alu_stmt = "               nir_instr_as_alu(instr)->fp_math_ctrl = 0;"
+              elif has_exact_field:
+                  alu_stmt = "               nir_instr_as_alu(instr)->exact = false;"
+
+              assert alu_stmt is not None, "Could not detect NIR fp_math_ctrl / exact field in nir.h"
+
+              with open(ir3_nir_c, "r", encoding="utf-8") as f:
+                  ir3_txt = f.read()
+
+              target_fn = "ir3_optimize_loop"
+              m_fn = re.search(r'\bir3_optimize_loop\s*\([^;{}]*\)\s*\{', ir3_txt, re.DOTALL)
+              if not m_fn:
+                  target_fn = "ir3_finalize_nir"
+                  m_fn = re.search(r'\bir3_finalize_nir\s*\([^;{}]*\)\s*\{', ir3_txt, re.DOTALL)
+              assert m_fn, "Could not locate ir3_optimize_loop or ir3_finalize_nir definition in ir3_nir.c"
+
+              m_param = re.search(r'nir_shader\s*\*\s*(\w+)', m_fn.group(0))
+              s_var = m_param.group(1) if m_param else "s"
+
+              fc_lines = []
+              if "FLOAT_CONTROLS_SIGNED_ZERO_INF_NAN_PRESERVE_FP32" in eh_txt:
+                  fc_lines.append(f"      {s_var}->info.float_controls_execution_mode &= ~FLOAT_CONTROLS_SIGNED_ZERO_INF_NAN_PRESERVE_FP32;")
+              if "FLOAT_CONTROLS_DENORM_PRESERVE_FP32" in eh_txt:
+                  fc_lines.append(f"      {s_var}->info.float_controls_execution_mode &= ~FLOAT_CONTROLS_DENORM_PRESERVE_FP32;")
+              if "FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32" in eh_txt:
+                  fc_lines.append(f"      {s_var}->info.float_controls_execution_mode |= FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;")
+
+              if "a735_fs_fast_math" not in ir3_txt:
+                  inject = (
+                      "\n   /* a735_fs_fast_math: relax strict FP32 in FS BEFORE NIR opt loop */\n"
+                      "   static int strict_fs_math = -1;\n"
+                      "   if (strict_fs_math < 0)\n"
+                      "      strict_fs_math = getenv(\"TU_STRICT_FS_MATH\") ? atoi(getenv(\"TU_STRICT_FS_MATH\")) : 0;\n"
+                      f"   if (!strict_fs_math && {s_var}->info.stage == MESA_SHADER_FRAGMENT) {{\n"
+                      + ("\n".join(fc_lines) + "\n" if fc_lines else "")
+                      + f"      nir_foreach_function_impl(impl, {s_var}) {{\n"
+                      "         nir_foreach_block(block, impl) {\n"
+                      "            nir_foreach_instr(instr, block) {\n"
+                      "               if (instr->type == nir_instr_type_alu) {\n"
+                      + alu_stmt + "\n"
+                      "               }\n"
+                      "            }\n"
+                      "         }\n"
+                      "      }\n"
+                      "   }\n"
+                  )
+                  ir3_txt = ir3_txt[:m_fn.end()] + inject + ir3_txt[m_fn.end():]
+                  if "<stdlib.h>" not in ir3_txt:
+                      ir3_txt = "#include <stdlib.h>\n" + ir3_txt
+                  with open(ir3_nir_c, "w", encoding="utf-8") as f:
+                      f.write(ir3_txt)
+                  print(f"[APPLIED] FS Fast-Math injected at entry of {target_fn}({s_var}) ({alu_stmt.strip()}).")
+          else:
+              print("[INFO] FS Fast-Math disabled (strict IEEE FP32 for maximum stability).")
+
+          # --- F. Isolate WinNative EXTRA_SCRIPT to A735-relevant Android/UBWC patches ---
+          wn_sh = "wn-drivers/build_wn_turnip.sh"
+          with open(wn_sh, "r", encoding="utf-8") as f:
+              txt = f.read()
+
+          clean_extra = (
+              'export EXTRA_SCRIPT="'
+              'patches/fix_gralloc_flushall.py:'
+              'patches/add_aimapper_gralloc.py:'
+              'patches/add_ubwc_swapchain_usage.py"'
+          )
+          txt_new, n = re.subn(r'export EXTRA_SCRIPT="[^"]*"', clean_extra, txt)
+          if n:
+              with open(wn_sh, "w", encoding="utf-8") as f:
+                  f.write(txt_new)
+              print("[APPLIED] Isolated EXTRA_SCRIPT to A735-relevant Android/UBWC patches.")
+
+          # --- G. Default 2G shader cache + profiled autotuner (overwrite=0 respects container env) ---
+          kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
+          if os.path.isfile(kgsl_cc):
+              with open(kgsl_cc, "r", encoding="utf-8") as f:
+                  ktxt = f.read()
+              if "a735_default_shader_cache" not in ktxt:
+                  ktxt += """
+          #include <stdlib.h>
+          __attribute__((constructor))
+          static void a735_default_shader_cache(void) {
+              setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
+              setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 0);
+              setenv("TU_AUTOTUNE_ALGO", "profiled", 0);
+          }
+          """
+                  with open(kgsl_cc, "w", encoding="utf-8") as f:
+                      f.write(ktxt)
+                  print(f"[APPLIED] Default shader cache (2G) and TU_AUTOTUNE_ALGO=profiled in {kgsl_cc}.")
+
+          # --- H. Inject stable NDK/Clang flags (ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true) ---
+          bt_sh = "wn-drivers/build_turnip.sh"
+          with open(bt_sh, "r", encoding="utf-8") as f:
+              btxt = f.read()
+
+          arch_flags = [
+              "-march=armv8.2-a+dotprod+fp16",
+              "-mtune=cortex-a720",
+              "-flto=thin",
+              "-fno-plt",
+              "-fno-semantic-interposition",
+              "-fomit-frame-pointer",
+              "-fno-math-errno",
+              "-fno-trapping-math",
+              "-falign-functions=32",
+              "-ffunction-sections",
+              "-fdata-sections",
+          ]
+          quoted_flags = ", ".join(f"'{fl}'" for fl in arch_flags)
+
+          for pattern in (
+              r"(?<!-D)(\bc_args\s*=\s*\[)",
+              r"(?<!-D)(\bcpp_args\s*=\s*\[)",
+              r"(-Dc_args=\[)",
+              r"(-Dcpp_args=\[)",
+          ):
+              btxt = re.sub(pattern, r"\1" + quoted_flags + ", ", btxt)
+
+          link_list = [
+              "-flto=thin",
+              "-fuse-ld=lld",
+              "-Wl,--lto-O3",
+              "-Wl,-O2",
+              "-Wl,--gc-sections",
+              "-Wl,--icf=safe",
+          ]
+          link_flags = ", ".join(f"'{fl}'" for fl in link_list)
+          for lpattern in (
+              r"(?<!-D)(\bc_link_args\s*=\s*\[)",
+              r"(?<!-D)(\bcpp_link_args\s*=\s*\[)",
+          ):
+              btxt = re.sub(lpattern, r"\1" + link_flags + ", ", btxt)
+
+          extra_meson = [
+              "-Doptimization=3",
+              "-Db_ndebug=true",
+              "-Dstrip=true",
+              "-Dcpp_rtti=false",
+              "-Dxmlconfig=disabled",
+              "-Dvulkan-layers=",
+              "-Dgallium-drivers=",
+              "-Dllvm=disabled",
+              "-Dopengl=false",
+              "-Dgbm=disabled",
+              "-Degl=disabled",
+              "-Dglx=disabled",
+              "-Dperfetto=true" if enable_perfetto else "-Dperfetto=false",
+              "-Dvalgrind=disabled",
+              "-Dandroid-libbacktrace=disabled",
+              "-Dbuild-tests=false",
+          ]
+          if "c_args" not in btxt:
+              flags_str = " ".join(arch_flags)
+              extra_meson.append(f"-Dc_args='{flags_str}'")
+          if "cpp_args" not in btxt:
+              flags_str = " ".join(arch_flags)
+              extra_meson.append(f"-Dcpp_args='{flags_str}'")
+          if "c_link_args" not in btxt:
+              lflags_str = " ".join(link_list)
+              extra_meson.append(f"-Dc_link_args='{lflags_str}'")
+          if "cpp_link_args" not in btxt:
+              lflags_str = " ".join(link_list)
+              extra_meson.append(f"-Dcpp_link_args='{lflags_str}'")
+
+          filtered_meson = [opt for opt in extra_meson if opt.split("=")[0] not in btxt]
+          if filtered_meson:
+              btxt = btxt.replace(
+                  "-Dbuildtype=release",
+                  "-Dbuildtype=release " + " ".join(filtered_meson),
+              )
+
+          with open(bt_sh, "w", encoding="utf-8") as f:
+              f.write(btxt)
+
+          assert "-mtune=cortex-a720" in btxt, "Failed to inject CPU tuning flags into build_turnip.sh"
+          assert "-flto=thin" in btxt, "Failed to inject ThinLTO flags into build_turnip.sh"
+          print("[APPLIED] Configured ARMv8.2-A + Cortex-A720 + ThinLTO + ICF + strip=true.")
+
+          # --- G1. Runtime KGSL power/priority switcher (TU_KGSL_PWR=stock|hiprio|max) ---
+          if os.path.isfile(kgsl_cc):
+              with open(kgsl_cc, "r", encoding="utf-8") as f:
+                  ktxt = f.read()
+              if "a735_kgsl_pwr_mode" not in ktxt:
+                  import textwrap
+                  pwr_helper = textwrap.dedent("""
+                  #include <stdint.h>
+                  #include <stdlib.h>
+                  #include <string.h>
+                  #include <sys/ioctl.h>
+                  #ifndef KGSL_PROP_PWR_CONSTRAINT
+                  #define KGSL_PROP_PWR_CONSTRAINT 0x12
+                  #endif
+                  #ifndef KGSL_CONTEXT_PWR_CONSTRAINT
+                  #define KGSL_CONTEXT_PWR_CONSTRAINT 0x00001000
+                  #endif
+                  #ifndef IOCTL_KGSL_SETPROPERTY
+                  #define IOCTL_KGSL_SETPROPERTY _IOW(KGSL_IOC_TYPE, 0x32, struct kgsl_device_getproperty)
+                  #endif
+                  struct a735_kgsl_pwr_constraint {
+                     uint32_t type;
+                     uint32_t context_id;
+                     uint64_t data;
+                     uint64_t size;
+                  };
+                  static int a735_kgsl_pwr_mode = -1;
+                  static int a735_kgsl_fd = -1;
+                  static uint32_t a735_kgsl_ctx = 0;
+                  static void a735_init_kgsl_pwr(void) {
+                     if (a735_kgsl_pwr_mode >= 0) return;
+                     const char *m = getenv("TU_KGSL_PWR");
+                     if (m && strcmp(m, "max") == 0) a735_kgsl_pwr_mode = 2;
+                     else if (m && strcmp(m, "hiprio") == 0) a735_kgsl_pwr_mode = 1;
+                     else a735_kgsl_pwr_mode = 0;
+                  }
+                  static void a735_apply_pwr_max(int fd, uint32_t ctx_id) {
+                     if (fd < 0 || !ctx_id) return;
+                     uint32_t sub_type = 1;
+                     struct a735_kgsl_pwr_constraint pwr = { 1, ctx_id, (uint64_t)(uintptr_t)&sub_type, sizeof(sub_type) };
+                     struct kgsl_device_getproperty prop = { KGSL_PROP_PWR_CONSTRAINT, &pwr, sizeof(pwr) };
+                     ioctl(fd, IOCTL_KGSL_SETPROPERTY, &prop);
+                  }
+                  static void a735_maybe_reassert_pwr(void) {
+                     if (a735_kgsl_pwr_mode != 2) return;
+                     static uint32_t cnt = 0;
+                     if ((__atomic_add_fetch(&cnt, 1, __ATOMIC_RELAXED) % 1000u) == 0u)
+                        a735_apply_pwr_max(a735_kgsl_fd, a735_kgsl_ctx);
+                  }
+                  """)
+                  m_inc = re.search(r'#include\s+"msm_kgsl\.h"[^\n]*\n', ktxt)
+                  if m_inc:
+                      ktxt = ktxt[:m_inc.end()] + "\n" + pwr_helper + "\n" + ktxt[m_inc.end():]
+                  else:
+                      incs = list(re.finditer(r'^\s*#include\s+[<"][^>"]+[>"][^\n]*\n', ktxt, re.M))
+                      pos = incs[-1].end() if incs else 0
+                      ktxt = ktxt[:pos] + "\n" + pwr_helper + "\n" + ktxt[pos:]
+                  m_dc = re.search(r"([ \t]*)([^\n]*IOCTL_KGSL_DRAWCTXT_CREATE\s*,\s*&(\w+)\s*\)\s*;)", ktxt)
+                  if m_dc:
+                      ind, call_stmt, req_var = m_dc.group(1), m_dc.group(2), m_dc.group(3)
+                      pre = (
+                          f"{ind}a735_init_kgsl_pwr();\n"
+                          f"{ind}if (a735_kgsl_pwr_mode >= 1) {req_var}.flags |= KGSL_CONTEXT_PWR_CONSTRAINT;\n"
+                      )
+                      post = (
+                          f"\n{ind}if (a735_kgsl_pwr_mode >= 1 && {req_var}.drawctxt_id) {{\n"
+                          f"{ind}   a735_kgsl_ctx = {req_var}.drawctxt_id;\n"
+                          f"{ind}   a735_apply_pwr_max(a735_kgsl_fd, a735_kgsl_ctx);\n"
+                          f"{ind}}}"
+                      )
+                      m_fd = re.search(r"ioctl\s*\(\s*([^,]+)\s*,\s*IOCTL_KGSL_DRAWCTXT_CREATE", call_stmt)
+                      if m_fd:
+                          fd_expr = m_fd.group(1).strip()
+                          post = f"\n{ind}a735_kgsl_fd = {fd_expr};" + post
+                      ktxt = ktxt[:m_dc.start()] + pre + ind + call_stmt + post + ktxt[m_dc.end():]
+                      print("[APPLIED] Hooked TU_KGSL_PWR into IOCTL_KGSL_DRAWCTXT_CREATE in tu_knl_kgsl.cc.")
+                  m_ks2 = re.search(r"(\b\w*queue_submit\w*\s*\([^;{}]*?\)\s*\{)", ktxt, re.DOTALL)
+                  if m_ks2:
+                      ktxt = ktxt[:m_ks2.end()] + "\n   a735_maybe_reassert_pwr();" + ktxt[m_ks2.end():]
+                      print("[APPLIED] Hooked a735_maybe_reassert_pwr() into queue_submit.")
+                  with open(kgsl_cc, "w", encoding="utf-8") as f:
+                      f.write(ktxt)
+
+          # --- G2. Zero-overhead TU_A735_TRACE=1 runtime tracer (logs to logcat only when TU_A735_TRACE=1) ---
+          q_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_queue.cc"
+          kgsl_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_knl_kgsl.cc"
+          vk_dir = "wn-drivers/mesa_ref/src/freedreno/vulkan"
+          # Ensure counters are defined in tu_queue.cc (always compiled)
+          if os.path.isfile(q_cc):
+              with open(q_cc, "r", encoding="utf-8") as f:
+                  qtxt = f.read()
+              if "tu_a735_gmem_cnt" not in qtxt:
+                  hdr_inc = '#include <inttypes.h>\n#include <stdlib.h>\n#include "util/log.h"\n#include "util/os_time.h"\n'
+                  cnt_def = (
+                      'extern "C" { int tu_a735_trace_enabled = 0; uint64_t tu_a735_gmem_cnt = 0; uint64_t tu_a735_sysmem_cnt = 0; '
+                      'uint64_t tu_a735_cs_grow_cnt = 0; uint64_t tu_a735_sub_cnt = 0; }\n'
+                      '__attribute__((constructor)) static void tu_a735_init_trace(void) {\n'
+                      '   const char *e = getenv("TU_A735_TRACE");\n'
+                      '   tu_a735_trace_enabled = (e && e[0] == \'1\') ? 1 : 0;\n'
+                      '}\n'
+                      'extern "C" void tu_a735_maybe_log(void);\n'
+                      'extern "C" void tu_a735_maybe_log(void) {\n'
+                      '   if (__builtin_expect(tu_a735_trace_enabled, 0)) {\n'
+                      '      static uint64_t last_ns = 0;\n'
+                      '      uint64_t s = __atomic_add_fetch(&tu_a735_sub_cnt, 1, __ATOMIC_RELAXED);\n'
+                      '      int64_t now = os_time_get_nano();\n'
+                      '      uint64_t prev = __atomic_load_n(&last_ns, __ATOMIC_RELAXED);\n'
+                      '      if (now > 0 && (uint64_t)now - prev >= 5000000000ULL &&\n'
+                      '          __atomic_compare_exchange_n(&last_ns, &prev, (uint64_t)now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {\n'
+                      '         mesa_logi("[A735_TRACE] stat ticks=%" PRIu64 " gmem=%" PRIu64 " sysmem=%" PRIu64 " cs_grow=%" PRIu64,\n'
+                      '                   s,\n'
+                      '                   __atomic_load_n(&tu_a735_gmem_cnt, __ATOMIC_RELAXED),\n'
+                      '                   __atomic_load_n(&tu_a735_sysmem_cnt, __ATOMIC_RELAXED),\n'
+                      '                   __atomic_load_n(&tu_a735_cs_grow_cnt, __ATOMIC_RELAXED));\n'
+                      '      }\n'
+                      '   }\n'
+                      '}\n'
+                  )
+                  qtxt = hdr_inc + cnt_def + qtxt
+                  with open(q_cc, "w", encoding="utf-8") as f:
+                      f.write(qtxt)
+                  print("[APPLIED] Defined tu_a735_maybe_log in tu_queue.cc.")
+
+          # Hook tu_a735_maybe_log() into kgsl_queue_submit (if present) or tu6_tile_render_begin/tu6_sysmem_render_begin
+          submit_hooked = False
+          if os.path.isfile(kgsl_cc):
+              with open(kgsl_cc, "r", encoding="utf-8") as f:
+                  ktxt2 = f.read()
+              m_ks = re.search(r'(\b\w*queue_submit\w*\s*\([^;{}]*?\)\s*\{)', ktxt2, re.DOTALL)
+              if m_ks and "tu_a735_maybe_log" not in ktxt2:
+                  ktxt2 = 'extern "C" void tu_a735_maybe_log(void);\n' + ktxt2[:m_ks.end()] + '\n   tu_a735_maybe_log();' + ktxt2[m_ks.end():]
+                  with open(kgsl_cc, "w", encoding="utf-8") as f:
+                      f.write(ktxt2)
+                  submit_hooked = True
+                  print(f"[APPLIED] TU_A735_TRACE hooked in {kgsl_cc} ({m_ks.group(1).splitlines()[0]}).")
+
+          dev_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_device.cc"
+          if os.path.isfile(dev_cc):
+              with open(dev_cc, "r", encoding="utf-8") as f:
+                  dvtxt = f.read()
+              if "a735_dev_trace" not in dvtxt:
+                  m_cd = re.search(r'(\*pDevice\s*=\s*tu_device_to_handle\(device\);)', dvtxt)
+                  if m_cd:
+                      dv_hook = '''/* a735_dev_trace */
+             if (getenv("TU_A735_TRACE") && getenv("TU_A735_TRACE")[0] == '1') {
+                const char *td = getenv("TU_DEBUG");
+                const char *fd = getenv("FD_MESA_DEBUG");
+                const char *sc = getenv("MESA_SHADER_CACHE_MAX_SIZE");
+                const char *pm = getenv("MESA_VK_WSI_PRESENT_MODE");
+                mesa_logi("[A735_TRACE] dev=%s TU_DEBUG=%s FD_DEBUG=%s cache=%s present=%s",
+                          physical_device->name ? physical_device->name : "?",
+                          td ? td : "-", fd ? fd : "-", sc ? sc : "-", pm ? pm : "-");
+             }
+             '''
+                      dvtxt = '#include <stdlib.h>\n#include "util/log.h"\n' + dvtxt[:m_cd.start()] + dv_hook + dvtxt[m_cd.start():]
+                      with open(dev_cc, "w", encoding="utf-8") as f:
+                          f.write(dvtxt)
+                      print("[APPLIED] TU_A735_TRACE device init log in tu_device.cc.")
+
+          with open(cmd_cc, "r", encoding="utf-8") as f:
+              cmd_txt = f.read()
+          if "tu_a735_gmem_cnt" not in cmd_txt:
+              cmd_changed = False
+              for fn_name, var_name in (("tu6_tile_render_begin", "tu_a735_gmem_cnt"), ("tu6_sysmem_render_begin", "tu_a735_sysmem_cnt")):
+                  m_rb = re.search(rf'({fn_name}\s*\([^)]*\)\s*\{{)', cmd_txt, re.DOTALL)
+                  if m_rb:
+                      extra_call = "" if submit_hooked else "\n   tu_a735_maybe_log();"
+                      cmd_txt = cmd_txt[:m_rb.end()] + f'\n   if (__builtin_expect(tu_a735_trace_enabled, 0)) __atomic_fetch_add(&{var_name}, 1, __ATOMIC_RELAXED);' + extra_call + cmd_txt[m_rb.end():]
+                      cmd_changed = True
+              if cmd_changed:
+                  cmd_txt = '#include <stdint.h>\nextern "C" { extern int tu_a735_trace_enabled; extern uint64_t tu_a735_gmem_cnt; extern uint64_t tu_a735_sysmem_cnt; void tu_a735_maybe_log(void); }\n' + cmd_txt
+                  with open(cmd_cc, "w", encoding="utf-8") as f:
+                      f.write(cmd_txt)
+                  print(f"[APPLIED] TU_A735_TRACE GMEM/Sysmem pass counters in tu_cmd_buffer.cc (periodic_hook={not submit_hooked}).")
+
+          with open(cs_cc, "r", encoding="utf-8") as f:
+              ctxt = f.read()
+          if "tu_a735_cs_grow_cnt" not in ctxt:
+              m_cg = re.search(r'(tu_cs_add_bo\s*\([^)]*\)\s*\{)', ctxt, re.DOTALL)
+              if m_cg:
+                  ctxt = '#include <stdint.h>\nextern "C" { extern int tu_a735_trace_enabled; extern uint64_t tu_a735_cs_grow_cnt; }\n' + ctxt[:m_cg.end()] + '\n   if (__builtin_expect(tu_a735_trace_enabled, 0)) __atomic_fetch_add(&tu_a735_cs_grow_cnt, 1, __ATOMIC_RELAXED);' + ctxt[m_cg.end():]
+                  with open(cs_cc, "w", encoding="utf-8") as f:
+                      f.write(ctxt)
+                  print("[APPLIED] TU_A735_TRACE CS grow counter in tu_cs.cc.")
+
+          # --- J. Opt-in UBWC for mutable formats with compatible fmt_list (TU_A735_MUTABLE_UBWC=1..7) ---
+          img_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_image.cc"
+          if os.path.isfile(img_cc):
+              with open(img_cc, "r", encoding="utf-8") as f:
+                  itxt = f.read()
+              m_ubwc = re.search(
+                  r'([ \t]*\} else if \(!mutable_ubwc_fc\) \{\n)(.*?)([ \t]*\} else \{\n[ \t]*is_mutable = true;)',
+                  itxt,
+                  re.DOTALL,
+              )
+              assert m_ubwc, "Could not locate !mutable_ubwc_fc block in tu_image.cc"
+              ubwc_lines = [
+                  "         } else if (!mutable_ubwc_fc) {",
+                  "            static int allow_mutable_ubwc = -1;",
+                  "            if (allow_mutable_ubwc < 0) {",
+                  '               const char *e = getenv("TU_A735_MUTABLE_UBWC");',
+                  "               allow_mutable_ubwc = e ? atoi(e) : 4;",
+                  "            }",
+                  "            bool r8g8_r16 = format_list_reinterprets_r8g8_r16(vk_format_to_pipe_format(image->vk.format), fmt_list);",
+                  "            bool fmt_list_has_swaps = format_list_has_swaps(fmt_list);",
+                  "            bool has_srgb = false, has_nonsrgb = false;",
+                  "            bool has_float = false, has_nonfloat = false;",
+                  "            if (fmt_list && fmt_list->viewFormatCount) {",
+                  "               for (uint32_t fi = 0; fi < fmt_list->viewFormatCount; fi++) {",
+                  "                  VkFormat vf = fmt_list->pViewFormats[fi];",
+                  "                  if (vk_format_is_srgb(vf)) has_srgb = true; else has_nonsrgb = true;",
+                  "                  if (util_format_is_float(vk_format_to_pipe_format(vf))) has_float = true; else has_nonfloat = true;",
+                  "               }",
+                  "            }",
+                  "            bool srgb_mix = has_srgb && has_nonsrgb;",
+                  "            bool float_mix = has_float && has_nonfloat;",
+                  "            uint32_t bpp = vk_format_get_blocksize(image->vk.format);",
+                  "            bool mode_ok = (allow_mutable_ubwc == 1) ||",
+                  "                           (allow_mutable_ubwc == 2 && !float_mix) ||",
+                  "                           (allow_mutable_ubwc == 3 && !srgb_mix) ||",
+                  "                           (allow_mutable_ubwc == 4 && !srgb_mix && !float_mix) ||",
+                  "                           (allow_mutable_ubwc == 5 && !srgb_mix && (!float_mix || bpp == 8)) ||",
+                  "                           (allow_mutable_ubwc == 6 && !srgb_mix && (!float_mix || bpp == 4)) ||",
+                  "                           (allow_mutable_ubwc == 7 && !srgb_mix && (!float_mix || bpp == 2));",
+                  "",
+                  "            if (allow_mutable_ubwc > 0 && mode_ok && !r8g8_r16 && !fmt_list_has_swaps &&",
+                  "                format_list_ubwc_possible(device, fmt_list, pCreateInfo)) {",
+                  "               is_mutable = true;",
+                  "            } else {",
+                  "               if (ubwc_enabled) {",
+                  "                  if (fmt_list && fmt_list->viewFormatCount == 2) {",
+                  "                     perf_debug(",
+                  "                        device,",
+                  '                        "Disabling UBWC on %dx%d %s resource due to mutable formats "',
+                  '                        "(fmt list %s, %s)",',
+                  "                        image->vk.extent.width, image->vk.extent.height,",
+                  "                        util_format_name(vk_format_to_pipe_format(image->vk.format)),",
+                  "                        util_format_name(vk_format_to_pipe_format(fmt_list->pViewFormats[0])),",
+                  "                        util_format_name(vk_format_to_pipe_format(fmt_list->pViewFormats[1])));",
+                  "                  } else {",
+                  "                     perf_debug(",
+                  "                        device,",
+                  '                        "Disabling UBWC on %dx%d %s resource due to mutable formats "',
+                  '                        "(fmt list %s)",',
+                  "                        image->vk.extent.width, image->vk.extent.height,",
+                  "                        util_format_name(vk_format_to_pipe_format(image->vk.format)),",
+                  '                        fmt_list ? "present" : "missing");',
+                  "                  }",
+                  "                  ubwc_enabled = false;",
+                  "               }",
+                  "",
+                  "               if (r8g8_r16 || fmt_list_has_swaps) {",
+                  "                  ubwc_enabled = false;",
+                  "                  force_linear_tile = true;",
+                  "               }",
+                  "            }",
+                  "         } else {",
+                  "            is_mutable = true;",
+              ]
+              new_ubwc_block = "\n".join(ubwc_lines)
+              itxt_new = itxt[:m_ubwc.start()] + new_ubwc_block + itxt[m_ubwc.end():]
+              if "<stdlib.h>" not in itxt_new:
+                  itxt_new = "#include <stdlib.h>\n" + itxt_new
+              with open(img_cc, "w", encoding="utf-8") as f:
+                  f.write(itxt_new)
+              print("[APPLIED] Added TU_A735_MUTABLE_UBWC=1..7 opt-in mutable UBWC support in tu_image.cc.")
+
+          # --- K. Tune autotuner for A735 (small RP < 2, big_gmem >= 4 default, +5% GMEM bias) ---
+          at_cc = "wn-drivers/mesa_ref/src/freedreno/vulkan/tu_autotune.cc"
+          if os.path.isfile(at_cc):
+              with open(at_cc, "r", encoding="utf-8") as f:
+                  atxt = f.read()
+              atxt_new, n_small = re.subn(
+                  r'(bool ignore_small_rp = !config\.test\(mod_flag::TUNE_SMALL\) && rp_state->drawcall_count < )5\b',
+                  r'\g<1>2',
+                  atxt,
+                  count=1,
+              )
+              assert n_small == 1, "Failed to patch ignore_small_rp threshold in tu_autotune.cc"
+              atxt_new, n_big = re.subn(
+                  r'(if \(config\.test\(mod_flag::BIG_GMEM\) && rp_state->drawcall_count >= )10\b',
+                  r'\g<1>4',
+                  atxt_new,
+                  count=1,
+              )
+              assert n_big == 1, "Failed to patch BIG_GMEM threshold in tu_autotune.cc"
+              atxt_new, n_def_flags = re.subn(
+                  r'(const char \*flags_env_str = os_get_option\("TU_AUTOTUNE_FLAGS"\);\n[ \t]*uint32_t mod_flags = )0;',
+                  r'\g<1>static_cast<uint32_t>(mod_flag::BIG_GMEM);',
+                  atxt_new,
+                  count=1,
+              )
+              assert n_def_flags == 1, "Failed to patch default mod_flags in tu_autotune.cc"
+              atxt_new, n_bw = re.subn(
+                  r'gmem_bandwidth = \(gmem_bandwidth \* 11 \+ total_draw_call_bandwidth\) / 10;',
+                  r'gmem_bandwidth = (gmem_bandwidth * 21 + total_draw_call_bandwidth * 2) / 20;',
+                  atxt_new,
+                  count=1,
+              )
+              assert n_bw == 1, "Failed to patch bandwidth_algo GMEM bias in tu_autotune.cc"
+              atxt_new, n_ba_fields = re.subn(
+                  r'(exponential_average<uint32_t> mean_samples_passed;\n)',
+                  r'\g<1>      std::atomic<uint32_t> sample_count{0};\n      std::atomic<uint32_t> use_count{0};\n',
+                  atxt_new,
+                  count=1,
+              )
+              assert n_ba_fields == 1, "Failed to add sample_count/use_count to bandwidth_algo"
+              atxt_new, n_ba_upd = re.subn(
+                  r'(mean_samples_passed\.add\(samples\);\n)',
+                  r'\g<1>         sample_count.fetch_add(1, std::memory_order_relaxed);\n',
+                  atxt_new,
+                  count=1,
+              )
+              assert n_ba_upd == 1, "Failed to update bandwidth_algo::update"
+              atxt_new, n_ba_fn = re.subn(
+                  r'(void update\(uint32_t samples\)\n[ \t]*\{[^}]+\}\n)',
+                  r'\g<1>      bool should_sample() { uint32_t sc = sample_count.load(std::memory_order_relaxed); return sc < 16 || (use_count.fetch_add(1, std::memory_order_relaxed) & 63) == 0; }\n',
+                  atxt_new,
+                  count=1,
+              )
+              assert n_ba_fn == 1, "Failed to add should_sample to bandwidth_algo"
+              atxt_new, n_attach = re.subn(
+                  r'([ \t]*)\*rp_ctx = cb_ctx\.attach_rp_entry\(device, std::move\(history_handle\), config, rp_state->drawcall_count\);',
+                  r'\g<1>bool need_entry = true;\n\g<1>if (config.is_enabled(algorithm::BANDWIDTH) && !config.test(mod_flag::PREEMPT_OPTIMIZE)) need_entry = history.bandwidth.should_sample();\n\g<1>if (need_entry) *rp_ctx = cb_ctx.attach_rp_entry(device, std::move(history_handle), config, rp_state->drawcall_count);',
+                  atxt_new,
+                  count=1,
+              )
+              assert n_attach == 1, "Failed to gate attach_rp_entry in tu_autotune.cc"
+              atxt_new, n_hist = re.subn(
+                  r'(constexpr size_t MAX_RP_HISTORIES = )1024;',
+                  r'\g<1>2048;',
+                  atxt_new,
+                  count=1,
+              )
+              assert n_hist == 1, "Failed to raise MAX_RP_HISTORIES in tu_autotune.cc"
+              with open(at_cc, "w", encoding="utf-8") as f:
+                  f.write(atxt_new)
+              print("[APPLIED] Tuned tu_autotune.cc (ignore_small_rp < 2, big_gmem >= 4 default, bandwidth +5% GMEM bias).")
+
+          # --- I. Diagnostics: git diff --stat, 0x8e07/RB_CCU_CACHE_CNTL, FD735 props ---
+          print("=== git diff --stat (active patches) ===")
+          print(subprocess.check_output(["git", "-C", "wn-drivers/mesa_ref", "diff", "--stat"], text=True))
+          print("=== All RB_CCU_CNTL sites in src/freedreno/vulkan ===")
+          print(subprocess.run(["grep", "-rn", "-C", "2", "RB_CCU_CNTL", "wn-drivers/mesa_ref/src/freedreno/vulkan/"], capture_output=True, text=True).stdout[:3000])
+          print("=== tu6_init_static_regs RB_CCU_CNTL diff ===")
+          print(subprocess.run(["git", "-C", "wn-drivers/mesa_ref", "diff", "-U4", "--", "src/freedreno/vulkan/tu_cmd_buffer.cc"], capture_output=True, text=True).stdout[:2500])
+          print("=== 0x8e07 & RB_CCU_CACHE_CNTL in src/freedreno ===")
+          print(subprocess.run(["grep", "-rn", "-E", "0x8e07|0x8e01|RB_CCU_CACHE_CNTL", "wn-drivers/mesa_ref/src/freedreno/registers/", "wn-drivers/mesa_ref/src/freedreno/vulkan/"], capture_output=True, text=True).stdout[:3000])
+          print("=== FD735 entry in freedreno_devices.py ===")
+          print(subprocess.run(["grep", "-n", "-C", "8", "FD735", "wn-drivers/mesa_ref/src/freedreno/common/freedreno_devices.py"], capture_output=True, text=True).stdout[:2000])
+
+          EOF
+
+      - name: Build & Collect Optimized A735 ZIP (Stock Devfreq, Pure Turnip)
+        run: |
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          cd wn-drivers
+          export MESA_LOCAL_SRC="$PWD/mesa_ref"
+          # Commit all local A735 patches so build_wn_turnip.sh git clone picks them up
+          git -C "$MESA_LOCAL_SRC" add -A
+          git -C "$MESA_LOCAL_SRC" -c user.name="turnip-ci" -c user.email="ci@local" commit -m "Apply A735 optimizations and trace" --allow-empty
+          git -C "$MESA_LOCAL_SRC" log -1 --stat
+          # Use 'b' (stock KGSL devfreq — no forced PWR_MAX clock lock)
+          export BUILD_VARIANTS="b"
+          export BUILD_VERSION="A735-Opt"
+          bash build_wn_turnip.sh
+
+          cd ..
+          mkdir -p out
+          BUILT_ZIP="$(find . -maxdepth 4 -name "*.zip" | head -n 1)"
+          if [ -z "$BUILT_ZIP" ]; then
+            echo "ERROR: No .zip file was produced!"
+            tail -n 80 wn-drivers/build_log_*.txt || true
+            exit 1
+          fi
+          cp -v "$BUILT_ZIP" out/Turnip-A735-Opt.zip
+          ls -lh out/Turnip-A735-Opt.zip
+
+      - name: Upload Adrenotools A735 Optimized ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Turnip-A735-Opt
+          path: out/Turnip-A735-Opt.zip
