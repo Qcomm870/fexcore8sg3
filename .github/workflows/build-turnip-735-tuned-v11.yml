@@ -44,7 +44,8 @@ jobs:
         env:
           MESA_REF: ${{ github.event.inputs.mesa_ref }}
         run: |
-          git clone --depth 1 https://github.com/Droid-Deck/Drivers.git dd-drivers
+          git clone --depth 1 https://gitlab.com/droiddeck/Drivers.git dd-drivers \
+            || git clone --depth 1 https://github.com/Droid-Deck/Drivers.git dd-drivers
           git clone --depth 1 --branch "$MESA_REF" \
             https://gitlab.freedesktop.org/mesa/mesa.git mesa_ref
 
@@ -427,7 +428,8 @@ jobs:
         env:
           MESA_REF: ${{ github.event.inputs.mesa_ref }}
         run: |
-          git clone --depth 1 https://github.com/Droid-Deck/Drivers.git dd-drivers
+          git clone --depth 1 https://gitlab.com/droiddeck/Drivers.git dd-drivers \
+            || git clone --depth 1 https://github.com/Droid-Deck/Drivers.git dd-drivers
           git clone --depth 1 --branch "$MESA_REF" \
             https://gitlab.freedesktop.org/mesa/mesa.git mesa_ref
 
