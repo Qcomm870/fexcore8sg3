@@ -34,9 +34,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            meson ninja-build pkg-config python3-mako python3-jinja2 \
+            ninja-build pkg-config python3-pip python3-mako python3-jinja2 \
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache jq
+          sudo pip3 install --break-system-packages -U 'meson>=1.7.0'
+          meson --version
 
       - name: Clone Mesa & apply A735 optimizations (standalone, no WinNative repo)
         env:
@@ -535,7 +537,6 @@ jobs:
           meson setup build-android mesa_ref \
             --cross-file android-aarch64.cross \
             -Dbuildtype=release \
-            -Doptimization=3 \
             -Db_ndebug=true \
             -Dstrip=true \
             -Dcpp_rtti=false \
@@ -600,7 +601,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            meson ninja-build pkg-config python3-mako python3-jinja2 \
+            ninja-build pkg-config python3-pip python3-mako python3-jinja2 \
             python3-yaml bison flex glslang-tools patchelf zip unzip \
             curl wget git ccache jq build-essential \
             libdrm-dev libx11-dev libxext-dev libxfixes-dev libxshmfence-dev \
@@ -608,6 +609,8 @@ jobs:
             libxcb-dri3-dev libxcb-present-dev libxcb-sync-dev libxcb-xfixes0-dev \
             libxcb-shm0-dev libxcb-randr0-dev libwayland-dev wayland-protocols \
             libwayland-egl-backend-dev libelf-dev zlib1g-dev libexpat1-dev
+          sudo pip3 install --break-system-packages -U 'meson>=1.7.0'
+          meson --version
 
       - name: Clone Mesa & apply A735 optimizations
         env:
@@ -824,7 +827,6 @@ jobs:
           CXXFLAGS="-march=armv8.2-a+dotprod+fp16 -mtune=cortex-a720 -fno-plt -fomit-frame-pointer" \
           meson setup build-linux-glibc mesa_ref \
             -Dbuildtype=release \
-            -Doptimization=3 \
             -Db_ndebug=true \
             -Dstrip=true \
             -Dplatforms=x11,wayland \
